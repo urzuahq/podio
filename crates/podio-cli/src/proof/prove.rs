@@ -9,7 +9,7 @@ use podio_contracts::Receipt;
 use podio_receipts::Proved;
 use serde_json::{json, Map, Value};
 
-use super::{actor, die, die_with, git, log_event, open, out, scope_of, Fail, GIT_TIMEOUT, R};
+use super::{actor, die, die_with, git, open, out, scope_of, Fail, GIT_TIMEOUT, R};
 use crate::scope::Ctx;
 
 const TREE_CHANGED: u8 = 3;
@@ -128,14 +128,7 @@ fn record(ctx: &Ctx, actor: &podio_state::Actor, doc: &Value) -> Result<(), Stri
     let rid = doc["id"].as_str().unwrap_or_default();
     if !crate::relay::relays(ctx) {
         let store = open(ctx).map_err(|Fail(m, _)| m)?;
-        return log_event(
-            &store,
-            actor,
-            "proof.receipt",
-            rid,
-            &json!({"receipt": doc}),
-        )
-        .map_err(|Fail(m, _)| m);
+        return super::record_receipt(&store, actor, rid, doc, None).map_err(|Fail(m, _)| m);
     }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut cmd = Command::new(exe);
@@ -206,7 +199,10 @@ mod tests {
         };
         r.id = r.compute_id().unwrap();
         let doc = stored_form(&r);
-        assert_eq!(super::super::receipt_id(doc.as_object().unwrap()), r.id);
+        assert_eq!(
+            super::super::receipt_id(doc.as_object().unwrap()),
+            Some(r.id)
+        );
         assert_eq!(doc.as_object().unwrap().keys().next().unwrap(), "id");
     }
 }

@@ -413,6 +413,14 @@ fn a_gate_that_cannot_answer_refuses_only_where_the_scope_opted_in() {
         &[("PODIO_GARITA", "/nonexistent/garita")],
     );
     assert_eq!(decision(missing.as_ref()), Some("deny"));
+    let bare = [("FAKE_GARITA_KIND", "allow"), ("PODIO_GARITA", "garita")];
+    let write = json!({"file_path": "README.md", "content": "x"});
+    let bare = e.hook("s5", "Write", write, &bare);
+    assert_eq!(decision(bare.as_ref()), Some("deny"));
+    assert!(
+        reason(bare.as_ref()).contains("isn't a full path"),
+        "{bare:?}"
+    );
 }
 
 #[test]
@@ -430,6 +438,7 @@ fn refuse_before_is_not_turned_on_over_a_gate_that_cannot_answer() {
     for broken in [
         ("FAKE_GARITA_KIND", "junk"),
         ("PODIO_GARITA", "/nonexistent/garita"),
+        ("PODIO_GARITA", "garita"),
     ] {
         let (ok, why) = set("true", &[broken]);
         assert!(

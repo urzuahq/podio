@@ -209,10 +209,22 @@ impl Env {
         Store::open(self.dir.join("state/t/state.db"), "t").unwrap()
     }
 
+    /// Changes the store as central, its PRs' verdicts as the page's own answers.
     fn edit(&self, f: impl FnOnce(&mut State)) {
-        self.store()
+        let mut store = self.store();
+        store
             .edit(&Actor::Central, |st| {
                 f(st);
+                Ok(())
+            })
+            .unwrap();
+        store
+            .edit(&Actor::Kit("page".into()), |st| {
+                for p in st.list_mut(Collection::Prs) {
+                    if let Some(g) = p.get_mut("garita").and_then(Value::as_object_mut) {
+                        g.insert("by".into(), json!("kit/page"));
+                    }
+                }
                 Ok(())
             })
             .unwrap();
@@ -9519,6 +9531,382 @@ fn a_brokered_page_never_opens_a_store_and_the_broker_writes_only_what_the_page_
     let _ = other.wait();
 }
 
+/// An envelope of kind `kit` as the page's own process can make one: signed with the page's key,
+/// over whatever action it likes.
+fn page_signed(e: &Env, actor: &str, action: &Value) -> Value {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+    use base64::Engine as _;
+    use ed25519_dalek::Signer as _;
+    static N: AtomicU64 = AtomicU64::new(0);
+    let raw = fs::read(e.dir.join("home/.config/podio/page-key")).unwrap();
+    let seed: [u8; 32] = B64.decode(raw.trim_ascii()).unwrap().try_into().unwrap();
+    let key = ed25519_dalek::SigningKey::from_bytes(&seed);
+    let at = chrono::DateTime::from_timestamp(now_secs(), 0).unwrap();
+    let mut env = json!({"v": 1, "scope": "t", "kind": "kit", "login": actor, "origin": "",
+        "at": format!("{at:?}"), "nonce": format!("page-made-{}", N.fetch_add(1, Ordering::Relaxed)),
+        "action": action});
+    let mut bytes = b"podio-page-v1:".to_vec();
+    bytes.extend(podio_contracts::jcs::canonicalize(&env).unwrap());
+    env["page"] = json!({
+        "key": format!("ed25519:{}", B64.encode(key.verifying_key().as_bytes())),
+        "sig": B64.encode(key.sign(&bytes).to_bytes())});
+    env
+}
+
+/// The patch that makes `change` to the store, as a page's store sends it.
+fn patch_of(e: &Env, actor: &str, env: &Value, change: impl FnOnce(&mut State)) -> Value {
+    let sum = podio_state::remote::digest;
+    let before = e.state();
+    let mut after = before.clone();
+    change(&mut after);
+    let (mut colls, mut meta) = (json!({}), json!({}));
+    for c in [Collection::Decisions, Collection::Todos, Collection::Inbox] {
+        for d in after.list(c) {
+            let was = before.list(c).iter().find(|b| b["id"] == d["id"]);
+            if was != Some(d) {
+                colls[c.name()]["docs"][d["id"].to_string()] =
+                    json!({"before": was.map(sum), "after": d});
+            }
+        }
+    }
+    for (k, v) in &after.meta {
+        let was = before.meta.get(k);
+        if was != Some(v) {
+            meta[k] = json!({"before": sum(&json!({"present": was.is_some(), "value": was})), "after": v});
+        }
+    }
+    json!({"op": "patch", "actor": actor, "patch": {"colls": colls, "meta": meta}, "seen": [],
+        "events": [], "dry_run": false, "envelope": env})
+}
+
+/// The envelope of the newest recorded page action of `kind`.
+fn recorded(e: &Env, kind: &str) -> Value {
+    let all = e.store().events(Some("page.action"), 0).unwrap();
+    let last = all.iter().rev().find(|x| x.payload["kind"] == kind);
+    last.unwrap_or_else(|| panic!("no {kind} recorded"))
+        .payload
+        .clone()
+}
+
+fn answered(st: &mut State, id: i64, reply: &str) {
+    let all = st.list_mut(Collection::Decisions);
+    let d = all.iter_mut().find(|d| d["id"] == id).unwrap();
+    d["answer"] = json!(reply);
+    d["answered_at"] = json!("2026-12-30T00:00:00+00:00");
+    d["via"] = json!("page");
+    d["by"] = json!(ME);
+    d["auth"] = json!("passkey-stepup");
+}
+
+#[test]
+fn a_policy_answer_reaches_the_store_only_with_an_assertion_over_that_decision_and_reply() {
+    let e = Env::new();
+    e.brokered.set(true);
+    github_pr(&e, HEAD, "APPROVED", true);
+    let merged = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    let ask = || {
+        let r = e.ok("central", &["config", "deploy=auto"]);
+        r["awaiting_page"][0]["decision"].as_i64().unwrap()
+    };
+    let first = ask();
+    let (s, mut a) = signed_in(&e);
+    checked_card(&s, &format!("todo:{merged}"));
+    let body = merge_body(&s, merged, HEAD, false);
+    let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+    let keep =
+        json!({"id": first, "reply": "keep ask", "card": s.card_id(&format!("decision:{first}"))});
+    let r = s.post("/answer", s.step_up(&mut a, "/answer", &keep));
+    assert_eq!(r.status, 200, "{}", r.text);
+    let second = ask();
+    // The first decision is open again, its "keep ask" still signed.
+    e.edit(|st| {
+        let all = st.list_mut(Collection::Decisions);
+        let d = all.iter_mut().find(|d| d["id"] == first).unwrap();
+        for k in ["answer", "answered_at", "via", "by", "auth", "applied_at"] {
+            d.as_object_mut().unwrap().remove(k);
+        }
+    });
+
+    let sock = e.dir.join("run/t/page.sock");
+    let me = format!("user/{ME}");
+    let (tap, kept) = (recorded(&e, "merge"), recorded(&e, "answer"));
+    assert!(tap["assertion"].is_object() && kept["assertion"].is_object());
+    let later = |on: &Value| page_signed(&e, &me, &json!({"op": "patch", "for": null, "on": on}));
+    let goes_on = |on: &Value| {
+        page_signed(
+            &e,
+            &me,
+            &json!({"op": "patch", "for": on["nonce"], "on": on}),
+        )
+    };
+    let own = page_signed(
+        &e,
+        "kit/page",
+        &json!({"op": "patch", "for": null, "on": tap}),
+    );
+    let apply = |id: i64| {
+        move |st: &mut State| {
+            answered(st, id, "apply");
+            st.meta.insert("deploy".into(), json!("auto"));
+        }
+    };
+    let only_setting = |st: &mut State| {
+        st.meta.insert("deploy".into(), json!("auto"));
+    };
+    let cases = [
+        (
+            "an old merge tap",
+            patch_of(&e, &me, &later(&tap), apply(second)),
+        ),
+        (
+            "a running merge",
+            patch_of(&e, &me, &goes_on(&tap), apply(second)),
+        ),
+        (
+            "the merge's own envelope",
+            patch_of(&e, &me, &tap, apply(second)),
+        ),
+        (
+            "an old answer",
+            patch_of(&e, &me, &later(&kept), apply(first)),
+        ),
+        (
+            "another reply",
+            patch_of(&e, &me, &goes_on(&kept), apply(first)),
+        ),
+        (
+            "another decision",
+            patch_of(&e, &me, &goes_on(&kept), apply(second)),
+        ),
+        ("no decision", patch_of(&e, &me, &later(&tap), only_setting)),
+        (
+            "the page's own write",
+            patch_of(&e, "kit/page", &own, apply(second)),
+        ),
+        (
+            "the page's own setting",
+            patch_of(&e, "kit/page", &own, only_setting),
+        ),
+    ];
+    let took: Vec<&str> = cases
+        .iter()
+        .filter(|(what, req)| {
+            let mut trial = req.clone();
+            trial["dry_run"] = json!(true);
+            let r = ask_broker(&sock, &trial).unwrap();
+            eprintln!("{what}: {r}");
+            r.get("ok").is_some()
+        })
+        .map(|(what, _)| *what)
+        .collect();
+    let r = ask_broker(&sock, &cases[0].1).unwrap();
+    let deploy = e.ok("central", &["policy"])["deploy"].clone();
+    assert_eq!((took, deploy), (vec![], json!("ask")), "{r}");
+}
+
+fn settle_done(st: &mut State, id: i64) {
+    let all = st.list_mut(Collection::Todos);
+    let t = all.iter_mut().find(|t| t["id"] == id).unwrap();
+    t["done_at"] = json!("2026-12-30T00:00:00+00:00");
+    t["done_via"] = json!("page");
+    t["done_by"] = json!(ME);
+    t["done_auth"] = json!("passkey-stepup");
+}
+
+#[test]
+fn a_signed_write_is_written_once_however_often_it_is_sent() {
+    let e = Env::new();
+    e.brokered.set(true);
+    let id = add_todo(&e, "Turn on branch protection", &json!({"domain": "api"}));
+    let (s, _a) = signed_in(&e);
+    let note = json!({"id": id, "action": "note", "text": "soon", "card": s.card_id(&format!("todo:{id}"))});
+    assert_eq!(s.post("/todo", note).status, 200);
+    let sock = e.dir.join("run/t/page.sock");
+    let me = format!("user/{ME}");
+    let on = recorded(&e, "todo");
+    let env = |op: &str| page_signed(&e, &me, &json!({"op": op, "for": on["nonce"], "on": on}));
+    let add = |env: &Value, text: &str| {
+        patch_of(&e, &me, env, |st| {
+            let t = &mut st.list_mut(Collection::Todos)[0];
+            let n = json!({"text": text, "by": ME, "via": "page",
+                "when": "2026-12-30T00:00:00+00:00"});
+            t["notes"].as_array_mut().unwrap().push(n);
+        })
+    };
+    let notes = || todo_of(&e, id)["notes"].as_array().unwrap().len();
+
+    let once = env("patch");
+    let first = add(&once, "one");
+    assert_eq!(ask_broker(&sock, &first).unwrap(), json!({"ok": null}));
+    assert_eq!(notes(), 2);
+    let mut event = json!({"op": "event", "actor": "kit/page", "kind": "page.note", "key": "k",
+        "payload": {}});
+    event["envelope"] = page_signed(&e, "kit/page", &json!({"op": "event"}));
+    let logged = ask_broker(&sock, &event).unwrap();
+    assert!(logged["ok"].is_i64(), "{logged}");
+
+    for restarted in [false, true] {
+        if restarted {
+            for b in e.brokers.borrow_mut().iter_mut() {
+                b.kill().unwrap();
+                b.wait().unwrap();
+            }
+            let (child, _) = broker(&e, my_uid());
+            e.brokers.borrow_mut().push(child);
+        }
+        // Sent again, it is answered as before and written no second time.
+        assert_eq!(ask_broker(&sock, &first).unwrap(), json!({"ok": null}));
+        assert_eq!(ask_broker(&sock, &event).unwrap(), logged);
+        let other = ask_broker(&sock, &add(&once, "two")).unwrap();
+        let why = other["error"].as_str().unwrap_or_default();
+        assert!(why.contains("used for another write"), "{other}");
+        assert_eq!(notes(), 2, "restarted: {restarted}");
+        let all = e.store().events(Some("page.note"), 0).unwrap();
+        assert_eq!(all.len(), 1, "restarted: {restarted}");
+    }
+    // A write that was refused used nothing up.
+    let late = env("patch");
+    let mut stale = add(&late, "three");
+    stale["patch"]["colls"]["todos"]["docs"][id.to_string()]["before"] = json!("0");
+    let r = ask_broker(&sock, &stale).unwrap();
+    assert!(r["error"].as_str().unwrap().contains("conflict"), "{r}");
+    assert_eq!(
+        ask_broker(&sock, &add(&late, "three")).unwrap(),
+        json!({"ok": null})
+    );
+    assert_eq!(notes(), 3);
+}
+
+#[test]
+fn a_later_step_writes_only_what_the_kept_tap_names() {
+    let e = Env::new();
+    e.brokered.set(true);
+    let (_s, _a, id) = queued_merge(&e);
+    let other = merge_todo(&e, 8, HEAD, "standard", &json!({}));
+    let plain = add_todo(&e, "Turn on branch protection", &json!({"domain": "api"}));
+    let sock = e.dir.join("run/t/page.sock");
+    let me = format!("user/{ME}");
+    let tap = rate_held(&e, id)["envelope"].clone();
+    let env = || page_signed(&e, &me, &json!({"op": "patch", "for": null, "on": tap}));
+    let trial = |change: &dyn Fn(&mut State)| {
+        let mut req = patch_of(&e, &me, &env(), change);
+        req["dry_run"] = json!(true);
+        ask_broker(&sock, &req).unwrap()
+    };
+    let covered = |r: &Value| r.get("ok").is_some();
+    let merge_of = |st: &mut State, id: i64, k: &str, v: Value| {
+        let all = st.list_mut(Collection::Todos);
+        all.iter_mut().find(|t| t["id"] == id).unwrap()["merge"][k] = v;
+    };
+    let inbox = |about: String| {
+        move |st: &mut State| {
+            let n = st.next_id();
+            st.list_mut(Collection::Inbox).push(
+                json!({"id": n, "from": format!("user (page, {ME})"), "kind": "fyi",
+                "ref": about, "at": "2026-12-30T00:00:00+00:00", "summary": "s", "text": "t"}),
+            );
+        }
+    };
+    let kept = json!({"by": ME, "head": HEAD, "at": "2026-12-30T00:00:00+00:00"});
+    let mut elsewhere = kept.clone();
+    elsewhere["head"] = json!("b".repeat(40));
+
+    for (what, r) in [
+        ("settles its task", trial(&|st| settle_done(st, id))),
+        (
+            "hands it to GitHub",
+            trial(&|st| merge_of(st, id, "queued", kept.clone())),
+        ),
+        ("tells central", trial(&inbox(format!("task {id}")))),
+    ] {
+        assert!(covered(&r), "{what}: {r}");
+    }
+    for (what, r) in [
+        ("another PR's task", trial(&|st| settle_done(st, other))),
+        (
+            "a task of another kind",
+            trial(&|st| settle_done(st, plain)),
+        ),
+        (
+            "another head",
+            trial(&|st| merge_of(st, id, "queued", elsewhere.clone())),
+        ),
+        (
+            "the PR it names",
+            trial(&|st| merge_of(st, id, "url", json!("https://github.com/o/r/pull/9"))),
+        ),
+        (
+            "the checks it clears",
+            trial(&|st| merge_of(st, id, "approval_clears", json!(["ci"]))),
+        ),
+        (
+            "word of another task",
+            trial(&inbox(format!("task {other}"))),
+        ),
+        (
+            "the page's login list",
+            trial(&|st| drop(st.meta.insert("release".into(), json!("auto")))),
+        ),
+    ] {
+        assert!(!covered(&r), "{what}: {r}");
+    }
+
+    let log = |kind: &str, key: &str, payload: Value| {
+        let env = page_signed(&e, &me, &json!({"op": "event", "for": null, "on": tap}));
+        ask_broker(
+            &sock,
+            &json!({"op": "event", "actor": me, "kind": kind, "key": key,
+            "payload": payload, "envelope": env}),
+        )
+        .unwrap()
+    };
+    let pr8 = "https://github.com/o/r/pull/8";
+    let of = |todo: i64| json!({"todo": todo, "head": HEAD, "by": ME});
+    for (what, r) in [
+        ("another task's merge", log("merge.done", pr8, of(other))),
+        ("its task, another PR", log("merge.done", pr8, of(id))),
+        ("an acceptance", log("accept.run", PR7, of(id))),
+        ("a gate", log("gate.state", PR7, of(id))),
+        (
+            "someone else's",
+            log(
+                "merge.failed",
+                PR7,
+                json!({"todo": id, "head": HEAD, "by": "you"}),
+            ),
+        ),
+    ] {
+        assert!(!covered(&r), "{what}: {r}");
+    }
+    assert!(covered(&log("merge.failed", PR7, of(id))));
+}
+
+#[test]
+fn a_brokered_page_settles_a_task_merged_by_hand_after_its_approval_was_over() {
+    let e = Env::new();
+    e.brokered.set(true);
+    github_pr(&e, HEAD, "REVIEW_REQUIRED", false);
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    let (s, mut a) = signed_in_with(&e, &[("PODIO_MERGE_WATCH_EVERY", "1")]);
+    checked_card(&s, &format!("todo:{id}"));
+    let body = json!({"todo": id, "head": HEAD, "card": s.card_id(&format!("todo:{id}"))});
+    red_check(&e);
+    let r = s.post("/approve-merge", s.step_up(&mut a, "/approve-merge", &body));
+    assert_eq!(r.status, 202, "{}", r.text);
+    e.edit(|st| {
+        let aw = &mut first_merge(st)["awaiting"];
+        aw["failed"] = json!("ci still red");
+        aw["told"] = json!({"at": utc_ago(1), "cause": "checks", "why": "ci still red"});
+    });
+    github_pr(&e, HEAD, "APPROVED", true);
+    assert!(
+        eventually(|| todo_of(&e, id)["done_at"].is_string()),
+        "{}",
+        todo_of(&e, id)
+    );
+}
+
 #[test]
 fn a_brokered_page_never_carries_out_a_queued_merge_its_person_did_not_sign() {
     let e = Env::new();
@@ -9686,11 +10074,9 @@ fn a_page_action_sent_twice_at_once_is_recorded_once() {
         .into_iter()
         .map(|h| h.join().unwrap())
         .collect();
-    assert_eq!(
-        answers.iter().filter(|r| r.get("ok").is_some()).count(),
-        1,
-        "{answers:?}"
-    );
+    // Each is answered as the one that was written.
+    assert!(answers[0]["ok"].is_i64(), "{answers:?}");
+    assert!(answers.iter().all(|r| *r == answers[0]), "{answers:?}");
     let again: Vec<_> = e
         .store()
         .events(Some("page.action"), 0)
@@ -11307,19 +11693,161 @@ fn a_card_with_no_button_over_changes_requested_says_who_must_act() {
     );
 }
 
+/// Sets the repo's `page.accept.check`, which Accept and Apply run before the commit.
+fn page_check(e: &Env, check: &str) {
+    let cfg = json!({"page": {"apply": true, "merge": true, "accept": {"check": check}}});
+    fs::write(
+        e.dir.join("gh/contents.json"),
+        json!({"content": base64_std(&cfg.to_string())}).to_string(),
+    )
+    .unwrap();
+}
+
+/// Clicks Accept or Apply on a card whose branch also brings `.hooks/pre-commit`, which the
+/// checkout's git config names. The answer, the branch's tip before, and the branch in the origin.
+fn click_with_a_hook(
+    e: &Env,
+    path: &'static str,
+    check: &str,
+) -> (Resp, String, PathBuf, &'static str) {
+    let (bare, seed, co, branch, id) = if path == "/accept" {
+        let o = Origin::new(e, true);
+        let id = o.todo(e, &json!({}));
+        (o.bare, o.seed, o.co, "rfc-5", id)
+    } else {
+        let (bare, seed, co, id) = apply_setup(e);
+        (bare, seed, co, "fix-ci", id)
+    };
+    page_check(e, check);
+    fs::create_dir(seed.join(".hooks")).unwrap();
+    let hook = seed.join(".hooks/pre-commit");
+    let adds = format!(
+        "#!/bin/sh\necho ran >> {}/ran\necho more > extra.txt\ngit add extra.txt\n",
+        e.dir.display()
+    );
+    fs::write(&hook, adds).unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    git(&seed, &["add", ".hooks"], e);
+    git(&seed, &["commit", "-qm", "hooks"], e);
+    git(&seed, &["push", "-q", "origin", branch], e);
+    git(&co, &["config", "core.hooksPath", ".hooks"], e);
+    let (s, mut a) = signed_in(e);
+    let body = if path == "/accept" {
+        accept_body(&accept_card(&s, id), id)
+    } else {
+        apply_body(&apply_card(&s, id), id)
+    };
+    let tip = out(&bare, &["rev-parse", branch]);
+    let r = s.post(path, s.step_up(&mut a, path, &body));
+    (r, tip, bare, branch)
+}
+
+#[test]
+fn accept_and_apply_run_no_hook_the_branch_brings() {
+    for (path, file) in [("/accept", RECORD), ("/apply", ".github/workflows/ci.yml")] {
+        let e = Env::new();
+        let (r, tip, bare, branch) = click_with_a_hook(&e, path, "true");
+        assert_eq!(r.status, 200, "{path}: {}", r.text);
+        assert!(!e.dir.join("ran").exists(), "{path} ran the branch's hook");
+        let changed = out(&bare, &["diff", "--name-only", &tip, branch]);
+        assert_eq!(changed, file, "{path}");
+    }
+}
+
+#[test]
+fn accept_and_apply_push_only_the_files_the_card_showed() {
+    for path in ["/accept", "/apply"] {
+        for check in [
+            "echo more > extra.txt; git add extra.txt",
+            "git reset -q --soft $(git commit-tree HEAD^{tree} -p HEAD -m more)",
+        ] {
+            let e = Env::new();
+            let check = format!("sh -c '{check}'");
+            let (r, tip, bare, branch) = click_with_a_hook(&e, path, &check);
+            assert_eq!(r.status, 409, "{path} {check}: {}", r.text);
+            assert!(
+                r.text.contains("isn't the change the card showed"),
+                "{}",
+                r.text
+            );
+            assert_eq!(
+                out(&bare, &["rev-parse", branch]),
+                tip,
+                "nothing was pushed"
+            );
+        }
+    }
+}
+
+#[test]
+fn accept_compares_what_it_pushes_with_the_branch_the_card_showed() {
+    let more = "echo more > extra.txt; git add extra.txt";
+    for (prepare, check, why) in [
+        (
+            format!("{more}; git commit -qm more"),
+            "git reset -q --soft HEAD~1",
+            "extra.txt is staged but the card doesn't name it",
+        ),
+        (
+            format!("{more}; git replace HEAD $(git commit-tree $(git write-tree) -m more)"),
+            "true",
+            "extra.txt changed outside the records",
+        ),
+        (
+            format!("{more}; git commit -qm more; echo $(git rev-parse HEAD HEAD~1) > $(git rev-parse --git-common-dir)/info/grafts"),
+            "git reset -q --soft HEAD~1",
+            "extra.txt is staged but the card doesn't name it",
+        ),
+    ] {
+        let e = Env::new();
+        let o = Origin::new(&e, true);
+        let id = o.todo(&e, &json!({}));
+        let sh = |c: &str| format!("sh -c '{c}'");
+        let cfg = json!({"page": {"accept": {"prepare": sh(&prepare), "check": sh(check)}}});
+        fs::write(
+            e.dir.join("gh/contents.json"),
+            json!({"content": base64_std(&cfg.to_string())}).to_string(),
+        )
+        .unwrap();
+        let (s, mut a) = signed_in(&e);
+        let body = accept_body(&accept_card(&s, id), id);
+        let tip = o.rev("rfc-5");
+        let r = s.post("/accept", s.step_up(&mut a, "/accept", &body));
+        assert_eq!(r.status, 409, "{prepare}: {}", r.text);
+        assert!(r.text.contains(why), "{prepare}: {}", r.text);
+        assert_eq!(o.rev("rfc-5"), tip, "{prepare}: nothing was pushed");
+    }
+}
+
 #[test]
 fn accept_and_apply_push_only_while_the_card_is_the_one_shown() {
-    for path in ["/accept", "/apply"] {
+    for (path, rewound) in [
+        ("/accept", false),
+        ("/apply", false),
+        ("/accept", true),
+        ("/apply", true),
+    ] {
         let e = Env::new();
         let stop = barrier(&e);
-        let (bare, co, branch, id) = if path == "/accept" {
+        let (bare, branch, id) = if path == "/accept" {
             let o = Origin::new(&e, true);
             let id = o.todo(&e, &json!({}));
-            (o.bare, o.co, "rfc-5", id)
+            (o.bare, "rfc-5", id)
         } else {
-            let (bare, _, co, id) = apply_setup(&e);
-            (bare, co, "fix-ci", id)
+            let (bare, _, _, id) = apply_setup(&e);
+            (bare, "fix-ci", id)
         };
+        let real = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|d| d.join("git"))
+            .find(|g| g.is_file())
+            .unwrap();
+        let wrapper = e.dir.join("bin/git");
+        let (stop, real) = (stop.display(), real.display());
+        let text = format!(
+            "#!/bin/sh\ncase \" $* \" in *\" commit \"*) {stop} ;; esac\nexec {real} \"$@\"\n"
+        );
+        fs::write(&wrapper, text).unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
         let (s, mut a) = signed_in(&e);
         let body = if path == "/accept" {
             accept_body(&accept_card(&s, id), id)
@@ -11328,7 +11856,17 @@ fn accept_and_apply_push_only_while_the_card_is_the_one_shown() {
         };
         let signed = s.step_up(&mut a, path, &body);
         let tip = out(&bare, &["rev-parse", branch]);
-        fs::copy(&stop, co.join(".git/hooks/pre-commit")).unwrap();
+        if rewound {
+            let back = out(&bare, &["rev-parse", &format!("{tip}~1")]);
+            let r = during(&e, &s, path, signed, || {
+                let at = format!("refs/heads/{branch}");
+                out(&bare, &["update-ref", &at, &back]);
+            });
+            assert_eq!(r.status, 409, "{path}: {}", r.text);
+            assert!(r.text.contains("push failed"), "{path}: {}", r.text);
+            assert_eq!(out(&bare, &["rev-parse", branch]), back, "{path}");
+            continue;
+        }
         let r = meanwhile(&e, &s, path, signed, |st| {
             reword(st, Collection::Todos, id, "Something else");
         });

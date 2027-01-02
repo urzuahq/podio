@@ -11,8 +11,8 @@ use std::time::Duration;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
-use crate::proof::tool_env;
-use crate::records::card::{accept_problem, outside};
+use crate::proof::{no_repo_code, tool_env};
+use crate::records::card::{accept_problem, commit_of, lease, outside, staged_tree};
 use crate::records::common::py_str;
 use crate::records::github::{config_label, gh_read, repo_config_text, run_bounded};
 
@@ -55,7 +55,7 @@ struct Setup {
 fn git(dir: &Path, args: &[&str], limit: Duration) -> Result<String, String> {
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(dir).args(args).stdin(Stdio::null());
-    tool_env(&mut cmd);
+    no_repo_code(tool_env(&mut cmd));
     let (ok, out, err) = run_bounded(cmd, limit);
     if ok {
         Ok(out)
@@ -346,7 +346,7 @@ fn shell_step(wt: &Path, cmd: &str, record: &str) -> Option<String> {
     };
     let mut c = Command::new(prog);
     c.args(&argv[1..]).current_dir(wt).stdin(Stdio::null());
-    tool_env(&mut c);
+    no_repo_code(tool_env(&mut c));
     // A repo's own command: what it asks GitHub can't be seen from here.
     crate::records::github::note_asked();
     let (ok, out, err) = run_bounded(c, GIT_TIMEOUT);
@@ -655,7 +655,7 @@ pub(super) fn run(acc: &Value, head: &str, by: &By<'_>) -> Result<Done, String> 
         );
         return Err(behind.map_or(e.clone(), |b| format!("{e}\n{b}")));
     }
-    let done = accept_on(&p.repo, &base, acc, &p.setup, by).map_err(|e| match &behind {
+    let done = accept_on(&p.repo, &base, head, acc, &p.setup, by).map_err(|e| match &behind {
         Some(b) => format!("{e}\n{b}"),
         None => e,
     })?;
@@ -707,6 +707,7 @@ fn blobs_at(repo: &Path, sha: &str, named: &[String]) -> Result<Vec<String>, Str
 fn accept_on(
     repo: &Path,
     sha: &str,
+    head: &str,
     acc: &Value,
     setup: &Setup,
     by: &By<'_>,
@@ -775,7 +776,7 @@ fn accept_on(
             named.push(path.clone());
         }
     }
-    // The repo's pre-commit hook runs formatters from node_modules, which a fresh worktree lacks.
+    // The repo's prepare and check may run tools from node_modules, which a fresh worktree lacks.
     let modules = repo.join("node_modules");
     if modules.is_dir() {
         let _ = std::os::unix::fs::symlink(&modules, wt.dir.join("node_modules"));
@@ -810,14 +811,15 @@ fn accept_on(
         }
         paths.push(path.to_string());
     }
+    let mut add = vec!["add", "--"];
+    add.extend(paths.iter().map(String::as_str));
+    git(&wt.dir, &add, GIT_TIMEOUT).map_err(|e| format!("commit failed:\n{e}"))?;
+    let tree = staged_tree(&wt.dir, sha, &named)?;
     if let Some(c) = &setup.check {
         if let Some(e) = shell_step(&wt.dir, c, &record) {
             return Err(e);
         }
     }
-    let mut add = vec!["add", "--"];
-    add.extend(paths.iter().map(String::as_str));
-    git(&wt.dir, &add, GIT_TIMEOUT).map_err(|e| format!("commit failed:\n{e}"))?;
     let trailer = format!("Accepted-from-page: todo {todo_id}\nAccepted-by: {decider}");
     git(
         &wt.dir,
@@ -833,7 +835,7 @@ fn accept_on(
     )
     .map_err(|e| format!("commit failed:\n{e}"))?;
     // Read before the push, so nothing that fails after it can hide that it was pushed.
-    let sha = git(&wt.dir, &["rev-parse", "HEAD"], GIT_TIMEOUT)?;
+    let commit = commit_of(&wt.dir, sha, &tree)?;
     super::broker::room_for_push()?;
     still()?;
     crate::records::github::note_asked();
@@ -843,13 +845,14 @@ fn accept_on(
             "push",
             "--quiet",
             "--no-verify",
+            &lease(&branch, Some(head)),
             "origin",
-            &format!("HEAD:refs/heads/{branch}"),
+            &format!("{commit}:refs/heads/{branch}"),
         ],
         PUSH_TIMEOUT,
     )
     .map_err(|e| format!("push failed:\n{e}"))?;
-    Ok(sha.trim().to_string())
+    Ok(commit)
 }
 
 #[cfg(test)]

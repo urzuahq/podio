@@ -8,7 +8,7 @@ pub(crate) struct Ctx {
     /// The scope whose store to open.
     #[arg(long, short = 's', global = true, env = "PODIO_SCOPE")]
     pub scope: Option<String>,
-    /// Who is acting: central (the default), or domain/<name>, task/<name>, user/<login>, kit/<part>.
+    /// Who is acting: central (the default), or domain/<name>, task/<name>, user/<login>.
     #[arg(long = "as", global = true, env = "PODIO_ACTOR")]
     pub actor: Option<String>,
 }

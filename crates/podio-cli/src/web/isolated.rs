@@ -48,14 +48,19 @@ pub(crate) fn program(name: &str) -> Result<PathBuf, String> {
 }
 
 /// The garita to run: on an isolated page the one the install records, which reads no program from
-/// its environment; else `PODIO_GARITA`, or `garita` on PATH.
+/// its environment; else `PODIO_GARITA`, which must be a full path, or `garita` on PATH without it.
 pub(crate) fn garita() -> Result<PathBuf, String> {
     if install().is_some() {
         return program("garita");
     }
-    Ok(std::env::var_os("PODIO_GARITA")
-        .filter(|g| !g.is_empty())
-        .map_or_else(|| PathBuf::from("garita"), PathBuf::from))
+    match std::env::var_os("PODIO_GARITA").filter(|g| !g.is_empty()) {
+        None => Ok(PathBuf::from("garita")),
+        Some(g) if Path::new(&g).is_absolute() => Ok(PathBuf::from(g)),
+        Some(g) => Err(format!(
+            "PODIO_GARITA is {}, which isn't a full path: name garita by its full path, or unset it",
+            g.to_string_lossy()
+        )),
+    }
 }
 
 fn program_in(i: &Install, name: &str) -> Result<PathBuf, String> {

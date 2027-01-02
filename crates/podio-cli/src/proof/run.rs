@@ -97,15 +97,17 @@ const NO_REPO_CODE: [(&str, &str); 2] =
     [("core.hooksPath", "/dev/null"), ("core.fsmonitor", "false")];
 
 /// `git`, running no hook and no file monitor the repo's config names.
-pub(super) fn git_bare(dir: &Path, args: &[&str], limit: Duration) -> (bool, String, String) {
+pub(crate) fn git_bare(dir: &Path, args: &[&str], limit: Duration) -> (bool, String, String) {
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(dir).args(args);
     no_repo_code(tool_env(&mut cmd));
     finish(cmd, args, limit)
 }
 
-/// The same for every git that `cmd` itself starts. Runs after `tool_env`.
-pub(super) fn no_repo_code(cmd: &mut Command) -> &mut Command {
+/// The same for every git that `cmd` itself starts, which also reads each object as it is, whatever
+/// `refs/replace` holds. Runs after `tool_env`.
+pub(crate) fn no_repo_code(cmd: &mut Command) -> &mut Command {
+    cmd.env("GIT_NO_REPLACE_OBJECTS", "1");
     if crate::web::isolated::install().is_some() {
         // Its tool_env pins both already.
         return cmd;

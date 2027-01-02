@@ -693,7 +693,16 @@ fn a_domain_records_its_own_prs_and_hands_them_to_the_named_owner() {
         s.put(&domain("app"), Collection::Prs, pr.clone()).is_err(),
         "a domain's own row starts without a verdict"
     );
-    for k in ["garita", "user_class", "files", "overridden", "gates"] {
+    for k in [
+        "garita",
+        "user_class",
+        "files",
+        "overridden",
+        "gates",
+        "state",
+        "merged_at",
+        "head",
+    ] {
         pr.as_object_mut().unwrap().shift_remove(k);
     }
     pr["class"] = json!("unknown");
@@ -1249,7 +1258,8 @@ fn a_domain_logs_events_only_about_what_it_owns() {
         }
         st.list_mut(Collection::Prs).push(
             json!({"url": pr, "repo": "o/r", "number": 1, "domain": "prs",
-                "added": "2026-12-09T10:00:00+00:00", "class": "c", "handed_by": "web"}),
+                "added": "2026-12-09T10:00:00+00:00", "class": "c", "handed_by": "web",
+                "head": "a".repeat(40)}),
         );
         Ok(())
     })
@@ -1258,13 +1268,15 @@ fn a_domain_logs_events_only_about_what_it_owns() {
         s.append_event(&Actor::parse(who).unwrap(), kind, Some(key), p)
             .is_ok()
     };
-    for (who, id, repo) in [
-        ("domain/web", "r-web", "o/r"),
-        ("domain/app", "r-app", "o/r"),
-        ("central", "r-central", "o/r"),
-        ("central", "r-else", "o/else"),
+    for (who, id, repo, commit) in [
+        ("domain/web", "r-web", "o/r", "b"),
+        ("domain/app", "r-app", "o/r", "a"),
+        ("central", "r-central", "o/r", "a"),
+        ("central", "r-earlier", "o/r", "b"),
+        ("central", "r-else", "o/else", "a"),
     ] {
-        let p = json!({"receipt": {"id": id, "repo": repo}, "actor": "domain/prs"});
+        let p = json!({"receipt": {"id": id, "repo": repo, "commit": commit.repeat(40)},
+            "actor": "domain/prs"});
         assert!(log(who, "proof.receipt", id, &p), "{id}");
     }
     let none = json!({});
@@ -1280,6 +1292,7 @@ fn a_domain_logs_events_only_about_what_it_owns() {
             ("task/web", "r-web", true),
             ("domain/prs", "r-web", true),
             ("domain/prs", "r-central", true),
+            ("domain/prs", "r-earlier", false),
             ("domain/prs", "r-app", false),
             ("domain/prs", "r-else", false),
             ("domain/app", "r-web", false),
@@ -1322,4 +1335,216 @@ fn a_domain_logs_events_only_about_what_it_owns() {
     }
     assert!(log("domain/web", "pr.hold", pr, &none));
     assert!(!log("domain/app", "pr.hold", pr, &none));
+}
+
+#[test]
+fn a_domain_never_writes_what_github_says_of_its_pr() {
+    let t = Tmp::new();
+    let mut s = t.open();
+    let url = "https://github.com/o/r/pull/1";
+    let row = json!({"url": url, "repo": "o/r", "number": 1, "domain": "app",
+        "added": "2026-12-09T10:00:00+00:00", "class": "unknown", "needs_person": true});
+    let set = |k: &str, v: Value| {
+        let mut r = row.clone();
+        r[k] = v;
+        r
+    };
+    let facts = [
+        ("state", json!("merged")),
+        ("state", json!("closed")),
+        ("state", json!("green")),
+        ("merged_at", json!("2026-12-09T11:00:00+00:00")),
+        ("head", json!("a".repeat(40))),
+    ];
+    for (k, v) in facts.clone() {
+        let o = s.put(&domain("app"), Collection::Prs, set(k, v));
+        assert!(matches!(o, Err(Error::Denied { .. })), "add with {k}");
+    }
+    s.put(&domain("app"), Collection::Prs, row.clone()).unwrap();
+    for (k, v) in facts {
+        let o = s.put(&domain("app"), Collection::Prs, set(k, v.clone()));
+        assert!(matches!(o, Err(Error::Denied { .. })), "change {k}");
+        let read = Actor::Kit("github".into());
+        s.put(&read, Collection::Prs, set(k, v)).unwrap();
+        let o = s.put(&domain("app"), Collection::Prs, row.clone());
+        assert!(matches!(o, Err(Error::Denied { .. })), "unset {k}");
+        s.put(&read, Collection::Prs, row.clone()).unwrap();
+    }
+    s.put(&domain("app"), Collection::Prs, set("title", json!("t")))
+        .unwrap();
+}
+
+#[test]
+fn a_domain_never_changes_which_pr_its_row_is_or_whose_it_was() {
+    let t = Tmp::new();
+    let mut s = t.open();
+    let app = domain("app");
+    let row = json!({"url": "https://github.com/o/r/pull/12", "repo": "o/r", "number": 12,
+        "domain": "app", "added": "2026-12-09T10:00:00+00:00", "class": "unknown",
+        "needs_person": true});
+    let set = |k: &str, v: Value| {
+        let mut r = row.clone();
+        r[k] = v;
+        r
+    };
+    let changes = [
+        ("repo", json!("o/else")),
+        ("number", json!(1)),
+        ("number", json!(13)),
+        ("handed_by", json!("web")),
+    ];
+    for (k, v) in changes.clone() {
+        let o = s.put(&app, Collection::Prs, set(k, v));
+        assert!(matches!(o, Err(Error::Denied { .. })), "add with {k}");
+    }
+    s.put(&app, Collection::Prs, row.clone()).unwrap();
+    for (k, v) in changes {
+        let o = s.put(&app, Collection::Prs, set(k, v));
+        assert!(matches!(o, Err(Error::Denied { .. })), "change {k}");
+    }
+
+    let owners = |s: &Store| {
+        s.list(Collection::Prs).unwrap()[0]
+            .get("past_owners")
+            .cloned()
+    };
+    s.put(&app, Collection::Prs, set("past_owners", json!(["web"])))
+        .unwrap();
+    assert_eq!(owners(&s), None);
+    s.put(&central(), Collection::Prs, set("domain", json!("web")))
+        .unwrap();
+    assert_eq!(owners(&s), Some(json!(["app"])));
+    for forged in [json!([]), json!(["docs"])] {
+        let mut r = set("domain", json!("web"));
+        r["past_owners"] = forged;
+        s.put(&domain("web"), Collection::Prs, r).unwrap();
+        assert_eq!(owners(&s), Some(json!(["app"])));
+    }
+}
+
+#[test]
+fn a_domains_event_names_no_other_domains_task_or_pr_anywhere() {
+    let t = Tmp::new();
+    let mut s = t.open();
+    let (mine, other) = (
+        "https://github.com/o/r/pull/1",
+        "https://github.com/o/r/pull/2",
+    );
+    s.edit(&central(), |st| {
+        for (url, n, d) in [(mine, 1, "app"), (other, 2, "web")] {
+            st.list_mut(Collection::Prs)
+                .push(json!({"url": url, "repo": "o/r", "number": n, "domain": d,
+                    "added": "2026-12-09T10:00:00+00:00", "class": "c"}));
+        }
+        Ok(())
+    })
+    .unwrap();
+    for (id, d) in [("app-1", "app"), ("web-1", "web")] {
+        let mut task = example("valid", "task.json");
+        task["id"] = json!(id);
+        task["domain"] = json!(d);
+        s.put(&central(), Collection::Tasks, task).unwrap();
+    }
+    let log = |kind: &str, key: &str, p: &Value| {
+        s.append_event(&domain("app"), kind, Some(key), p).is_ok()
+    };
+    for (key, p, ok) in [
+        ("r_1", json!({"task": "app-1"}), true),
+        ("r_1", json!({"task": "free"}), true),
+        ("r_1", json!({"task": "web-1"}), false),
+        ("r_1", json!({"settlement": {"task": "web-1"}}), false),
+        (
+            "r_1",
+            json!({"task": "app-1", "settlement": {"task": "web-1"}}),
+            false,
+        ),
+        ("web-1", json!({"task": "app-1"}), false),
+        ("web-1", json!({}), false),
+    ] {
+        assert_eq!(log("settlement.record", key, &p), ok, "{key} {p}");
+    }
+    let p = json!({"task": "app-1", "settlement": {"task": "web-1"}});
+    assert!(!log("settlement", "app-1", &p));
+    assert!(log(
+        "settlement",
+        "app-1",
+        &json!({"settlement": {"task": "app-1"}})
+    ));
+    for kind in [
+        "gate.state",
+        "gate.triggered",
+        "pr.agent_merge",
+        "pr.hold",
+        "pr.after",
+    ] {
+        for k in ["url", "pr"] {
+            assert!(!log(kind, mine, &json!({k: other})), "{kind} {k}");
+            assert!(log(kind, mine, &json!({k: mine})), "{kind} {k}");
+        }
+    }
+}
+
+#[test]
+fn a_prs_verdict_names_the_actor_that_gave_it_whatever_a_write_says() {
+    let t = Tmp::new();
+    let mut s = t.open();
+    let page = Actor::Kit("page".into());
+    let command = Actor::Kit("garita".into());
+    let row = |class: &str, by: Option<&str>| {
+        let mut r = json!({"url": "https://github.com/o/r/pull/1", "repo": "o/r", "number": 1,
+            "domain": "app", "added": "2026-12-09T10:00:00+00:00", "class": class,
+            "needs_person": false, "garita": {"source": "matched", "head": "a".repeat(40)}});
+        if let Some(by) = by {
+            r["garita"]["by"] = json!(by);
+        }
+        r
+    };
+    for (who, class, said, by) in [
+        (&command, "docs", Some("kit/page"), "kit/garita"),
+        (&command, "docs", Some("kit/page"), "kit/garita"),
+        (&central(), "docs", Some("kit/page"), "kit/garita"),
+        (&domain("app"), "docs", Some("kit/page"), "kit/garita"),
+        (&page, "docs", Some("kit/garita"), "kit/garita"),
+        (&page, "docs", None, "kit/garita"),
+        (&page, "docs", Some("kit/page"), "kit/page"),
+        (&page, "docs", None, "kit/page"),
+        (&command, "docs", None, "kit/page"),
+        (&command, "docs", Some("kit/garita"), "kit/page"),
+        (&command, "code", Some("kit/page"), "kit/garita"),
+        (&page, "docs", None, "kit/garita"),
+        (&page, "code", Some("kit/page"), "kit/page"),
+        (&central(), "docs", Some("kit/page"), "central"),
+    ] {
+        s.put(who, Collection::Prs, row(class, said)).unwrap();
+        let held = s.list(Collection::Prs).unwrap()[0]["garita"]["by"].clone();
+        assert_eq!(held, by, "{who} {class} {said:?}");
+    }
+}
+
+#[test]
+fn a_verdict_that_names_no_actor_becomes_the_pages_only_when_the_page_says_so() {
+    let t = Tmp::new();
+    let mut s = t.open();
+    let page = Actor::Kit("page".into());
+    let command = Actor::Kit("garita".into());
+    let claim = Some("kit/page");
+    for (who, title, said, by) in [
+        (&page, "a", None, None),
+        (&page, "b", None, None),
+        (&page, "b", Some("kit/garita"), None),
+        (&command, "b", claim, None),
+        (&central(), "b", claim, None),
+        (&domain("app"), "b", claim, None),
+        (&page, "b", claim, claim),
+    ] {
+        let mut row = json!({"url": "https://github.com/o/r/pull/1", "repo": "o/r", "number": 1,
+            "domain": "app", "added": "2026-12-09T10:00:00+00:00", "class": "docs", "title": title,
+            "needs_person": false, "garita": {"source": "matched", "head": "a".repeat(40)}});
+        if let Some(said) = said {
+            row["garita"]["by"] = json!(said);
+        }
+        s.put(who, Collection::Prs, row).unwrap();
+        let held = s.list(Collection::Prs).unwrap()[0]["garita"]["by"].clone();
+        assert_eq!(held.as_str(), by, "{who} {title} {said:?}");
+    }
 }

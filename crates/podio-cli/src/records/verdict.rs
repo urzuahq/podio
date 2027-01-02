@@ -38,6 +38,15 @@ pub(crate) fn counts(pr: &Value, head: &str) -> bool {
     !head.is_empty() && text(&pr["garita"], "head") == Some(head)
 }
 
+/// The page, as the store names it in `garita.by`.
+const PAGE: &str = "kit/page";
+
+/// Whether the verdict recorded on `pr` is for `head` and the page's own. The store takes this `by`
+/// from the page alone, and no command runs under a `kit/` name.
+pub(crate) fn by_page(pr: &Value, head: &str) -> bool {
+    counts(pr, head) && text(&pr["garita"], "by") == Some(PAGE)
+}
+
 /// The `garita` field for a `risk` object, at `head` when the verdict counts there.
 pub(crate) fn field(risk: &Value, source: &str, head: Option<&str>) -> Value {
     let of = |k: &str| risk.get(k).cloned().unwrap_or(Value::Null);
@@ -159,20 +168,30 @@ pub(crate) fn apply(
     pr.insert("garita".into(), verdict);
 }
 
-/// Asks garita about a tracked PR and records the answer on its row.
+/// Asks garita about a tracked PR and records the answer on its row. The page's own answer never
+/// loosens what is recorded for that head; where the base has no garita config, what central
+/// recorded for it becomes the page's.
 pub(crate) fn refresh(ctx: &Ctx, actor: &Actor, url: &str) -> Res<Asked> {
     let asked = ask(url);
-    if matches!(asked.answer, Answer::Said(_)) {
+    let page = actor.to_string() == PAGE;
+    let said = matches!(asked.answer, Answer::Said(_));
+    if said || page && matches!(asked.answer, Answer::NoConfig) {
         let mut store = ctx.open().or_else(super::common::die)?;
         store.edit(actor, |st: &mut State| {
             let guard = super::page::guarded(st);
             let i = find(st, Collection::Prs, "url", url, "PR")?;
-            apply(
-                &guard,
-                obj(&mut st.list_mut(Collection::Prs)[i]),
-                &asked,
-                None,
-            );
+            let pr = &mut st.list_mut(Collection::Prs)[i];
+            let here = page && asked.head.as_deref().is_some_and(|h| counts(pr, h));
+            if said {
+                let claim = here.then(|| Claim {
+                    class: text(pr, "class").map(str::to_string),
+                    needs_person: pr["needs_person"] != json!(false),
+                });
+                apply(&guard, obj(pr), &asked, claim.as_ref());
+            }
+            if page && (said || here && text(&pr["garita"], "by") == Some("central")) {
+                pr["garita"]["by"] = json!(PAGE);
+            }
             Ok(())
         })?;
     }

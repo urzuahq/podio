@@ -38,10 +38,10 @@ A runner computes the tree before it runs the command. If the command changes tr
 ## The id
 
 1. Take the receipt without `id` and `signature`.
-2. Serialize it with the JSON Canonicalization Scheme ([RFC 8785](https://www.rfc-editor.org/rfc/rfc8785)). Because every number is an integer, this is: object keys sorted by code point, no insignificant whitespace, UTF-8, and only the escapes RFC 8785 requires.
+2. Serialize it with the JSON Canonicalization Scheme ([RFC 8785](https://www.rfc-editor.org/rfc/rfc8785)). Because every number is an integer, this is: object keys sorted by their UTF-16 code units, no insignificant whitespace, UTF-8, and only the escapes RFC 8785 requires.
 3. `id` is `sha256:` and the lowercase hex SHA-256 of those bytes.
 
-A receipt whose `id` doesn't match its contents is invalid. Anyone can recompute the id, so it proves integrity, not authorship.
+A receipt whose `id` doesn't match its contents, or that has a number that isn't an integer, is invalid. One already in a store may have its id in an older form, with keys sorted by code point and any number as it was written: podio still verifies it there, and neither issues nor takes in another. Anyone can recompute the id, so it proves integrity, not authorship.
 
 ## Signature
 

@@ -463,6 +463,66 @@ fn receipt_add_checks_and_records_once() {
     );
 }
 
+/// `receipt` under the id of `text`, its canonical form without `id`.
+fn with_id(mut receipt: Value, text: &str) -> Value {
+    use sha2::Digest;
+    let hex: String = sha2::Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    receipt["id"] = json!(format!("sha256:{hex}"));
+    receipt
+}
+
+#[test]
+fn an_id_is_rfc_8785s_and_one_recorded_in_the_older_form_still_verifies() {
+    let e = Env::new();
+    let id = e.prove(&["true"]);
+    let base = e.events("proof.receipt")[0]["payload"]["receipt"].clone();
+    assert_eq!(base["id"], id);
+    let (emoji, private) = ("\u{1f600}", "\u{e000}");
+    let made = |ms: Value, first: &str, second: &str| {
+        let mut r = base.clone();
+        r["duration_ms"] = ms;
+        r["runner"] = json!({first: 1, second: 2});
+        let mut body = r.as_object().unwrap().clone();
+        body.shift_remove("id");
+        let sorted: std::collections::BTreeMap<_, _> = body.into_iter().collect();
+        // Its own keys are ASCII, where every order is the same, and `runner` stays as made.
+        let text = serde_json::to_string(&sorted).unwrap();
+        with_id(r, &text)
+    };
+    let add = |r: &Value| e.with_stdin("task/x", &["receipt-add", "-"], &r.to_string());
+
+    let canonical = made(json!(5), emoji, private);
+    let o = add(&canonical);
+    assert!(o.status.success(), "{}", stderr(&o));
+    for (old, why) in [
+        (
+            made(json!(5), private, emoji),
+            "its id doesn't match its contents",
+        ),
+        (made(json!(1.5), "a", "b"), "its numbers must be integers"),
+    ] {
+        let o = add(&old);
+        assert!(stderr(&o).contains(why), "{}", stderr(&o));
+        podio_state::Store::open(e.dir.join("state/t/state.db"), "t")
+            .unwrap()
+            .append_event(
+                &podio_state::Actor::Central,
+                "proof.receipt",
+                old["id"].as_str(),
+                &json!({"receipt": old}),
+            )
+            .unwrap();
+        let o = e.run(
+            "central",
+            &["proof", old["id"].as_str().unwrap(), "--pr", &e.pr()],
+        );
+        assert!(o.status.success(), "{}", stderr(&o));
+    }
+}
+
 #[test]
 fn proof_refuses_a_commit_that_isnt_the_pr_head() {
     let e = Env::new();
@@ -976,4 +1036,83 @@ fn a_domain_verifies_centrals_receipt_for_a_pr_it_owns() {
     let o = e.run("domain/web", &verify);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     assert!(!e.run("domain/api", &verify).status.success());
+
+    e.write("tracked.txt", "two\n");
+    e.commit("second");
+    let pr = e.pr();
+    let o = e.run("domain/web", &["proof", id, "--pr", &pr]);
+    assert!(stderr(&o).contains("may not log"), "{}", stderr(&o));
+    let o = e.run("central", &["proof", id, "--pr", &pr]);
+    assert_eq!(json_out(&o)["verified"], false);
+}
+
+#[test]
+fn two_agents_that_make_the_same_receipt_record_it_once() {
+    let e = Env::new();
+    let mut by: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut shared = None;
+    for _ in 0..200 {
+        // The id holds the second and the milliseconds a run took, so the two start together.
+        let runs: Vec<_> = ["domain/web", "domain/api"]
+            .iter()
+            .map(|who| {
+                e.command(who, &["prove", "--", "true"])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        for (i, run) in runs.into_iter().enumerate() {
+            let o = run.wait_with_output().unwrap();
+            assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+            let line = String::from_utf8_lossy(&o.stdout);
+            let v: Value = serde_json::from_str(line.lines().last().unwrap()).unwrap();
+            let id = v["receipt"].as_str().unwrap().to_string();
+            if by.insert(id.clone(), i).is_some_and(|was| was != i) {
+                shared = Some(id);
+            }
+        }
+        if shared.is_some() {
+            break;
+        }
+    }
+    let id = shared.expect("two runs in the same second with the same duration");
+    let held = || {
+        let all = e.events("proof.receipt");
+        all.into_iter()
+            .filter(|v| v["key"] == id.as_str())
+            .collect::<Vec<_>>()
+    };
+    let first = held();
+    assert_eq!(first.len(), 1, "{first:?}");
+
+    let mut differs = first[0]["payload"]["receipt"].clone();
+    differs["output_sha256"] = json!("0".repeat(64));
+    let o = e.with_stdin("domain/docs", &["receipt-add", "-"], &differs.to_string());
+    assert!(
+        stderr(&o).contains("doesn't match its contents"),
+        "{}",
+        stderr(&o)
+    );
+    assert_eq!(held().len(), 1);
+}
+
+#[test]
+fn a_copy_that_differs_from_the_recorded_receipt_is_refused() {
+    let signed = signed_receipt();
+    let mut again: podio_contracts::Receipt = serde_json::from_value(signed.clone()).unwrap();
+    podio_receipts::sign(&mut again, &[8u8; 32]);
+    let again = serde_json::to_value(&again).unwrap();
+    let e = Env::new();
+    let add = |who: &str, r: &Value| e.with_stdin(who, &["receipt-add", "-"], &r.to_string());
+    for who in ["domain/web", "domain/api"] {
+        let o = add(who, &signed);
+        assert!(o.status.success(), "{}", stderr(&o));
+    }
+    for who in ["domain/web", "domain/api"] {
+        let o = add(who, &again);
+        assert!(stderr(&o).contains("this copy differs"), "{}", stderr(&o));
+    }
+    assert_eq!(e.events("proof.receipt").len(), 1);
 }

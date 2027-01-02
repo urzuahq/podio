@@ -705,9 +705,10 @@ pub(super) fn run(ctx: &Ctx, a: Args) -> R<u8> {
             super::py_str(rec.get("relayed_from"))
         ));
     }
-    let problems = rec["receipt"]
-        .as_object()
-        .map_or_else(|| vec!["not an object".into()], receipt_problems);
+    let problems = rec["receipt"].as_object().map_or_else(
+        || vec!["not an object".into()],
+        |r| receipt_problems(r, true),
+    );
     if !problems.is_empty() && a.void.is_none() {
         return die(format!(
             "this receipt is malformed, so it isn't re-run: {}",

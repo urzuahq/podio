@@ -25,7 +25,12 @@ def canonical(doc):
             for x in v:
                 check(x)
     check(doc)
-    return json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+
+    def ordered(v):
+        if isinstance(v, dict):
+            return {k: ordered(v[k]) for k in sorted(v, key=lambda k: k.encode("utf-16-be"))}
+        return [ordered(x) for x in v] if isinstance(v, list) else v
+    return json.dumps(ordered(doc), separators=(",", ":"), ensure_ascii=False).encode()
 
 
 def b64u(b):

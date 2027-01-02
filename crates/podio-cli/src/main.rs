@@ -106,6 +106,11 @@ fn main() -> ExitCode {
         return fail(format!("can't run PODIO_FALLBACK: {e}"));
     }
     let cli = Cli::parse();
+    if let Some(a) = cli.ctx.actor.as_deref().filter(|a| a.starts_with("kit/")) {
+        return fail(format!(
+            "no command runs as {a}: kit/ names podio's own processes"
+        ));
+    }
     match cli.command {
         Cmd::Records(c) => records::run(c, &cli.ctx),
         Cmd::Messages(c) => messages::run(c, &cli.ctx),

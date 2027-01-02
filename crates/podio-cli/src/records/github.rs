@@ -8,8 +8,15 @@ use base64::Engine;
 use regex::{Regex, RegexBuilder};
 use serde_json::Value;
 
+use podio_state::Actor;
+
 use super::common::{die, repr, Res};
 use super::ratelimit;
+
+/// Who writes what GitHub said of a PR, whoever's command asked.
+pub(crate) fn reader() -> Actor {
+    Actor::Kit("github".into())
+}
 
 const CONFIG: &str = ".podio/config.yml";
 const GH_TIMEOUT: Duration = Duration::from_secs(60);

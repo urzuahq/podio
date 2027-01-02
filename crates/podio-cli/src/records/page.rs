@@ -12,7 +12,7 @@ use super::common::{die, is_set, out, py_str, repr, text, Res};
 use super::derive::{settled, todo_open, waits_on};
 use super::github::gh_read;
 use super::policy::not_independent;
-use super::verdict::counts;
+use super::verdict::{by_page, counts};
 use crate::scope::Ctx;
 use crate::settings::{self, Span, PERSON};
 
@@ -232,14 +232,14 @@ pub(crate) fn guarded(st: &State) -> Vec<String> {
 }
 
 /// Whether no one but the person may merge this PR's class: guarded, given approvals by garita,
-/// or unknown. A PR podio has no record of counts as unknown, and so does one whose verdict isn't
-/// for `head`.
+/// or unknown. A PR podio has no record of counts as unknown, and so does one without a verdict of
+/// the page's own for `head`.
 pub(crate) fn class_needs_person(st: &State, pr: Option<&Value>, head: &str) -> bool {
     needs_person_with(&guarded(st), pr, head)
 }
 
 fn needs_person_with(guard: &[String], pr: Option<&Value>, head: &str) -> bool {
-    let Some(pr) = pr.filter(|p| counts(p, head)) else {
+    let Some(pr) = pr.filter(|p| by_page(p, head)) else {
         return true;
     };
     let classes: Vec<&str> = ["class", "user_class"]
@@ -257,9 +257,9 @@ fn needs_person_with(guard: &[String], pr: Option<&Value>, head: &str) -> bool {
         || approvals > 0.0
 }
 
-/// Whether the recorded verdict was given for a head other than `head`.
+/// Whether the recorded verdict was given for a head other than `head`, or not to the page.
 fn outdated(pr: &Value, head: &str) -> bool {
-    is_set(pr["garita"].get("head")) && !counts(pr, head)
+    is_set(pr["garita"].get("head")) && !by_page(pr, head)
 }
 
 /// What a card says of a class that doesn't count for its head.
@@ -267,10 +267,15 @@ fn verdict_note(pr: &Value, head: &str) -> Option<String> {
     let class = ["user_class", "class"]
         .iter()
         .find_map(|k| text(pr, k).filter(|c| !c.is_empty() && *c != "unknown"))?;
-    if counts(pr, head) {
+    if by_page(pr, head) {
         return None;
     }
-    let why = if let Some(was) = text(&pr["garita"], "head") {
+    let why = if counts(pr, head) {
+        let by = text(&pr["garita"], "by").unwrap_or("an earlier version");
+        format!(
+            "The page has no verdict of its own for this head yet: {class} was recorded by {by}."
+        )
+    } else if let Some(was) = text(&pr["garita"], "head") {
         let was = was.get(..7).unwrap_or(was);
         format!("The verdict ({class}) is out of date: it was given for {was}, not this head.")
     } else if text(&pr["garita"], "source") == Some("domain") {
@@ -303,7 +308,7 @@ fn class_shown<'a>(pr: &'a Value, head: &str) -> Option<&'a str> {
 }
 
 /// The class a card at `head` shows for the PR `url`: `unknown` for one with no row, no class or
-/// a verdict for another head, which is what merging it would record.
+/// no verdict of the page's own for that head, which is what merging it would record.
 pub(crate) fn class_of<'a>(st: &'a State, url: &str, head: &str) -> &'a str {
     st.list(Collection::Prs)
         .iter()
@@ -1029,13 +1034,11 @@ fn pr_item(scan: &mut Scan<'_>, row: &Pr<'_>, live: Option<&Value>, github_ok: b
     if state == "closed" {
         return;
     }
-    let pinned = field("head")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            row.todo
-                .and_then(|t| t.get("merge"))
-                .and_then(|m| text(m, "head"))
-        })
+    let pinned = row
+        .todo
+        .and_then(|t| t.get("merge"))
+        .and_then(|m| text(m, "head"))
+        .or_else(|| field("head").and_then(Value::as_str))
         .map(str::to_string);
     let head = live
         .and_then(|l| text(l, "headRefOid"))
@@ -1629,7 +1632,7 @@ mod tests {
             "merge": {"url": url, "head": "a"}}));
         st.list_mut(Collection::Prs)
             .push(json!({"url": url, "class": "standard", "domain": "api",
-                "garita": {"source": "matched", "head": "a"}}));
+                "garita": {"source": "matched", "head": "a", "by": "kit/page"}}));
         let coll = |s: &str| match s {
             "decision:1" => (Collection::Decisions, 0),
             "todo:2" => (Collection::Todos, 0),

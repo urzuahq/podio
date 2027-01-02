@@ -11,17 +11,18 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use podio_state::remote::Remote;
-use podio_state::{Collection, Error, Store};
+use podio_state::{Collection, Error, Once, State, Store};
 use serde_json::{json, Value};
 
+use super::covers::{self, Signed};
 use super::envelope::{self, PageKey};
 use crate::records::clock;
 use crate::scope::Ctx;
 
 /// How far an envelope's `at` may be from the broker's clock when the write comes in.
 const FRESH: i64 = 1800;
-/// How long an action the broker took in may go on writing: its later writes ride the page's own
-/// envelope over the person's, signed as each is made. A batch of 20 slow items, or an Accept
+/// How long an action the broker took in may go on writing: each of its writes rides the page's own
+/// envelope over the person's, signed as it is made. A batch of 20 slow items, or an Accept
 /// checking many records, can run past `FRESH` but not past this.
 pub(crate) const MAX_ACTION: i64 = 6 * 3600;
 
@@ -213,7 +214,7 @@ pub(crate) fn any_action(_: &Value) -> bool {
 }
 
 /// Whether an action's body names task `id` at `head`: on its own, or in a batch's items.
-fn names_task(action: &Value, id: &str, head: &str) -> bool {
+pub(super) fn names_task(action: &Value, id: &str, head: &str) -> bool {
     let text = |v: &Value| match v {
         Value::String(s) => Some(s.clone()),
         Value::Number(n) => Some(n.to_string()),
@@ -335,27 +336,15 @@ fn broker_err(message: impl Into<String>) -> Error {
 }
 
 impl Client {
-    /// The envelope a write carries: a person's write carries the action this thread runs; the
-    /// page's own (as `kit/...`) one of kind `kit` signed now, naming that action's nonce when
-    /// there is one.
+    /// The envelope a write carries: the page's own, of kind `kit`, signed now with a nonce used for
+    /// this one write. A person's write names the action this thread runs, or the one a later step
+    /// rides.
     fn envelope_for(&self, req: &Value) -> Result<Value, Error> {
         let current = CURRENT.with(|c| c.borrow().clone());
         let on = ON.with(|c| c.borrow().clone());
         let actor = req["actor"].as_str().unwrap_or_default();
-        // An action still going past half the broker's window writes on as its continuation:
-        // the page's envelope, signed now, over the person's.
-        let late = current.as_ref().is_some_and(|e| {
-            e["at"]
-                .as_str()
-                .and_then(clock::parse)
-                .is_none_or(|a| clock::now_secs() - a > fresh() / 2)
-        });
         let for_nonce = current.as_ref().map(|e| e["nonce"].clone());
-        let on = match current {
-            Some(env) if !page_own(actor) && !late => return Ok(env),
-            Some(env) if !page_own(actor) => Some(env),
-            _ => on,
-        };
+        let on = current.filter(|_| !page_own(actor)).or(on);
         if !page_own(actor) && on.is_none() {
             return Err(broker_err(format!(
                 "a write as {actor} outside an action the page signed"
@@ -377,9 +366,9 @@ impl Client {
         Ok(envelope::envelope(&core, page, None))
     }
 
-    /// Sends one request and reads its reply. A read is retried once on a fresh connection (the
-    /// broker may have restarted); a write goes on a fresh connection of its own and is never
-    /// sent twice, so a lost reply can't apply it twice.
+    /// Sends one request and reads its reply, and once more on a fresh connection when none came
+    /// (the broker may have restarted). A write goes on connections of its own. Sent again it has
+    /// the same nonce, so the broker writes it once and answers as it did, or would have.
     fn exchange(&self, line: &str, write: bool) -> Result<Value, Error> {
         let connect = || -> Result<BufReader<UnixStream>, Error> {
             let s = UnixStream::connect(&self.socket)
@@ -390,8 +379,10 @@ impl Client {
             Ok(BufReader::new(s))
         };
         if write {
-            let mut c = connect()?;
-            return round(&mut c, line);
+            let once = || round(&mut connect()?, line);
+            return once().or_else(|_| once()).map_err(|e| {
+                broker_err(format!("no answer, so this may or may not be written: {e}"))
+            });
         }
         let mut conn = self
             .conn
@@ -581,17 +572,39 @@ fn answer(store: &mut Store, req: &Value, public: &Path) -> Result<Value, String
         let _one = WRITING
             .lock()
             .map_err(|_| "the broker's write lock is poisoned")?;
-        allowed(store, req, &envelope::read_public(public))?;
-        return podio_state::remote::serve(store, req).map_err(|e| e.to_string());
+        let public = envelope::read_public(public);
+        let env = &req["envelope"];
+        if envelope::check_page(env, &public) != "ok" {
+            return Err("refused: the write carries no envelope the page signed".into());
+        }
+        let nonce = env["nonce"].as_str().unwrap_or_default();
+        let request = podio_state::remote::digest(req);
+        if let Some((was, reply)) = store.answered(nonce).map_err(|e| e.to_string())? {
+            if was == request {
+                return Ok(reply);
+            }
+            return Err("refused: this envelope was used for another write".into());
+        }
+        allowed(store, req, &public)?;
+        let at = clock::now_secs();
+        // An envelope may be as far ahead of this clock as behind it.
+        let since = at - 2 * fresh();
+        let once = Once {
+            nonce,
+            request: &request,
+            at,
+            since,
+        };
+        return podio_state::remote::serve_once(store, req, Some(&once)).map_err(|e| e.to_string());
     }
     podio_state::remote::serve(store, req).map_err(|e| e.to_string())
 }
 
-/// Whether a write may go in: its envelope verifies, is fresh, and covers its actor and kind.
+/// Whether a write may go in: its envelope, which the page signed, is fresh, and covers its actor and kind.
 fn allowed(store: &Store, req: &Value, public: &envelope::Public) -> Result<(), String> {
     let env = &req["envelope"];
-    if envelope::check_page(env, public) != "ok" {
-        return Err("refused: the write carries no envelope the page signed".into());
+    if env["nonce"].as_str().is_none_or(str::is_empty) {
+        return Err("refused: the envelope has no nonce".into());
     }
     if env["scope"].as_str() != Some(store.scope()) {
         return Err("refused: the envelope is for another scope".into());
@@ -663,7 +676,8 @@ fn allowed(store: &Store, req: &Value, public: &envelope::Public) -> Result<(), 
 }
 
 /// The checks every write passes after its actor's: the person's passkey where the action needs
-/// it, and a page action recorded with its own envelope.
+/// it, that the action covers what the write does, and a page action recorded with its own
+/// envelope.
 fn check_tail(
     store: &Store,
     req: &Value,
@@ -671,21 +685,39 @@ fn check_tail(
     public: &envelope::Public,
     kind: &str,
 ) -> Result<(), String> {
-    let asserted = || {
-        envelope::check_assertion(env, public) == "ok"
-            || (kind == "kit" && envelope::check_assertion(&env["action"]["on"], public) == "ok")
-    };
-    if ASSERTED.contains(&kind) && !asserted() {
+    let on = &env["action"]["on"];
+    let signed = if kind == "kit" { on } else { env };
+    let asserted = envelope::check_assertion(signed, public) == "ok";
+    if ASSERTED.contains(&kind) && !asserted {
         return Err(format!(
             "refused: {kind} needs the person's passkey over this action"
         ));
     }
-    if req["op"] == "patch" && answers_policy(store, &req["patch"])? && !asserted() {
-        return Err("refused: a policy answer needs the person's passkey over it".into());
+    let own = page_own(req["actor"].as_str().unwrap_or_default());
+    let act = Signed {
+        login: signed["login"].as_str().unwrap_or_default(),
+        kind: signed["kind"].as_str().unwrap_or_default(),
+        action: &signed["action"],
+        asserted,
+        later: kind == "kit" && env["action"]["for"].is_null(),
+    };
+    let st = store.read().map_err(|e| e.to_string())?;
+    if req["op"] == "patch" {
+        let after = podio_state::remote::patched(&st, &req["patch"]).map_err(|e| e.to_string())?;
+        if !own {
+            act.covers_patch(&st, &after)?;
+        } else if answers_policy(&st, &after) || covers::sets_policy(&st, &after) {
+            return Err("refused: a policy answer needs the person's passkey over it".into());
+        }
     }
-    let mut with_patch = req["events"].as_array().into_iter().flatten();
-    if with_patch.any(|e| e["kind"] == envelope::EVENT) {
-        return Err("refused: a page action is recorded on its own".into());
+    for e in req["events"].as_array().into_iter().flatten() {
+        if e["kind"] == envelope::EVENT {
+            return Err("refused: a page action is recorded on its own".into());
+        }
+        if !own {
+            let what = e["kind"].as_str().unwrap_or_default();
+            act.covers_event(&st, what, e["key"].as_str(), &e["payload"])?;
+        }
     }
     if req["op"] == "event" && req["kind"] == envelope::EVENT {
         // Its own envelope, or (written late) the page's continuation over it.
@@ -705,24 +737,22 @@ fn check_tail(
         if seen {
             return Err("refused: this page action is already recorded".into());
         }
+    } else if req["op"] == "event" && !own {
+        let what = req["kind"].as_str().unwrap_or_default();
+        act.covers_event(&st, what, req["key"].as_str(), &req["payload"])?;
     }
     Ok(())
 }
 
-/// Whether a patch changes a policy decision, judged on what the store holds after it: one that drops
-/// the `policy` mark, or the whole decision, changes it too.
-fn answers_policy(store: &Store, patch: &Value) -> Result<bool, String> {
+/// Whether a write changes a policy decision: one that drops the `policy` mark, or the whole
+/// decision, changes it too.
+fn answers_policy(before: &State, after: &State) -> bool {
     let c = Collection::Decisions;
-    if patch["colls"].get(c.name()).is_none() {
-        return Ok(false);
-    }
-    let before = store.read().map_err(|e| e.to_string())?;
-    let after = podio_state::remote::patched(&before, patch).map_err(|e| e.to_string())?;
     let (was, is) = (before.list(c), after.list(c));
     let made = is.iter().filter(|d| !was.contains(d));
     let undone = was.iter().filter(|d| !is.contains(d));
     let policy = |d: &Value| d.get("policy").is_some_and(|p| !p.is_null());
-    Ok(made.chain(undone).any(policy))
+    made.chain(undone).any(policy)
 }
 
 #[cfg(test)]
@@ -793,6 +823,45 @@ mod tests {
     }
 
     #[test]
+    fn a_write_whose_answer_was_lost_is_sent_again_as_it_was_and_then_fails_aloud() {
+        let dir = std::env::temp_dir().join(format!("podio-broker-write-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("page.sock");
+        let l = UnixListener::bind(&sock).unwrap();
+        let (tx, sent) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for (n, stream) in l.incoming().take(4).enumerate() {
+                let mut s = stream.unwrap();
+                let mut line = String::new();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let _ = r.read_line(&mut line);
+                tx.send(line).unwrap();
+                if n == 1 {
+                    let _ = writeln!(s, "{}", json!({"ok": 7}));
+                }
+            }
+        });
+        let client = Client {
+            socket: sock,
+            scope: "s".into(),
+            key: Arc::new(PageKey::load_or_create(&dir).unwrap()),
+            conn: Mutex::new(None),
+            timeout: Duration::from_secs(5),
+        };
+        let log = json!({"op": "event", "actor": "kit/page", "kind": "k", "payload": {}});
+        assert_eq!(client.call(log.clone()).unwrap(), json!(7));
+        let (first, again) = (sent.recv().unwrap(), sent.recv().unwrap());
+        assert_eq!(first, again);
+        let e = client.call(log).unwrap_err().to_string();
+        assert!(e.contains("may or may not be written"), "{e}");
+        let next = sent.recv().unwrap();
+        assert_ne!(first, next, "another write has a nonce of its own");
+        assert_eq!(next, sent.recv().unwrap());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_patch_that_takes_the_policy_mark_off_still_answers_a_policy() {
         let dir = std::env::temp_dir().join(format!("podio-broker-policy-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -809,7 +878,11 @@ mod tests {
             })
             .unwrap();
         let now = store.list(Collection::Decisions).unwrap();
-        let of = |p: Value| answers_policy(&store, &json!({"colls": {"decisions": p}, "meta": {}}));
+        let st = store.read().unwrap();
+        let of = |p: Value| {
+            let p = json!({"colls": {"decisions": p}, "meta": {}});
+            podio_state::remote::patched(&st, &p).map(|after| answers_policy(&st, &after))
+        };
         let sum = podio_state::remote::digest;
         let (one, two) = (sum(&now[0]), sum(&now[1]));
         let mut marked = doc(2);
@@ -831,7 +904,7 @@ mod tests {
                 false,
             ),
         ] {
-            assert_eq!(of(p.clone()), Ok(is), "{p}");
+            assert_eq!(of(p.clone()).unwrap(), is, "{p}");
         }
         let before = sum(&json!(now));
         for (after, is) in [
@@ -839,7 +912,7 @@ mod tests {
             (json!([now[1]]), true),
             (json!([now[1], now[0]]), false),
         ] {
-            assert_eq!(of(json!({"before": before, "after": after})), Ok(is));
+            assert_eq!(of(json!({"before": before, "after": after})).unwrap(), is);
         }
         assert!(of(json!({"before": before})).is_err());
         assert!(of(json!({"docs": "x"})).is_err());

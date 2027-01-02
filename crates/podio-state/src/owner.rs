@@ -66,7 +66,72 @@ pub(crate) fn stamp(actor: &Actor, before: &State, after: &mut State) -> Result<
             doc.insert("owner".into(), Value::String(dom.clone()));
         }
     }
+    withdrawn(dom, before, after);
     Ok(())
+}
+
+/// The PR an open Merge or Approve card asks the person for.
+fn card_url(t: &Value) -> Option<&str> {
+    let settled = ["done_at", "skipped_at"]
+        .iter()
+        .any(|k| t.get(*k).is_some_and(|v| !v.is_null()));
+    t.get("merge")
+        .and_then(|m| m.get("url"))
+        .and_then(Value::as_str)
+        .filter(|_| !settled)
+}
+
+/// Adds a line to the page for each PR, open on GitHub, whose last open card a domain's change
+/// takes away.
+fn withdrawn(dom: &str, before: &State, after: &mut State) {
+    let mut lines: Vec<String> = Vec::new();
+    for t in before.list(Collection::Todos) {
+        let Some(url) = card_url(t) else { continue };
+        let ended = before
+            .get(Collection::Prs, url)
+            .and_then(|p| p.get("state"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| matches!(s, "merged" | "closed"));
+        let kept = after
+            .list(Collection::Todos)
+            .iter()
+            .any(|a| card_url(a) == Some(url));
+        if !ended && !kept {
+            let title = t.get("title").and_then(Value::as_str).unwrap_or("untitled");
+            lines.push(format!("{dom} withdrew its card for {url}: {title}."));
+        }
+    }
+    let old = before.list(Collection::Changes).len();
+    let changes = after.list_mut(Collection::Changes);
+    for line in lines {
+        // An edit is stamped once to check it and once to write it.
+        let said = |c: &Value| c.get("text").and_then(Value::as_str) == Some(line.as_str());
+        if !changes.iter().skip(old).any(said) {
+            changes.push(serde_json::json!({"when": crate::now(), "text": line}));
+        }
+    }
+}
+
+/// What the page and GitHub make of a card: a domain's re-card drops these, and it sets none.
+const CARD_PROGRESS: [&str; 5] = [
+    "queued",
+    "auto",
+    "awaiting",
+    "rate_limited",
+    "queue_ejected",
+];
+
+/// Whether a domain's change to a card leaves alone what the page and GitHub made of it.
+fn keeps_progress(before: Option<&Value>, after: Option<&Value>) -> bool {
+    let of = |d: Option<&Value>, k: &str| {
+        d.and_then(|d| d.get("merge"))
+            .and_then(|m| m.get(k))
+            .cloned()
+    };
+    CARD_PROGRESS.iter().all(|k| {
+        let now = of(after, k);
+        now.is_none() || now == of(before, k)
+    })
 }
 
 /// Event kinds the commands a domain or task runs write: gates, the guard, receipts, settlements,
@@ -181,7 +246,11 @@ pub(crate) fn check_about(
             };
             owns(p)
                 && of("repo").is_some_and(|r| p.get("repo") == Some(r))
-                && (central || had(acts_for(recorder, st)))
+                && (if central {
+                    of("commit").is_some_and(|c| p.get("head") == Some(c))
+                } else {
+                    had(acts_for(recorder, st))
+                })
         });
         by_pr
             || central
@@ -216,23 +285,23 @@ pub(crate) fn check_about(
             Ok(())
         }
         "settlement" | "settlement.record" => {
-            let named = text(payload, "task");
-            let task = if kind == "settlement" {
-                if named.is_some_and(|t| t != about) {
-                    return deny("its payload names another task");
-                }
-                about.to_string()
-            } else {
-                named.unwrap_or_default()
-            };
-            if let Some(row) = st.get(Collection::Tasks, &task) {
-                return if owns(row) {
-                    Ok(())
-                } else {
-                    deny(&format!("task {task} is another domain's"))
-                };
-            }
             let settled = payload.get("settlement").unwrap_or(&Value::Null);
+            let named = [text(payload, "task"), text(settled, "task")];
+            if kind == "settlement" && named.iter().flatten().any(|t| t != about) {
+                return deny("its payload names another task");
+            }
+            let mut own = false;
+            for task in named.iter().flatten().map(String::as_str).chain([about]) {
+                match st.get(Collection::Tasks, task) {
+                    Some(row) if !owns(row) => {
+                        return deny(&format!("task {task} is another domain's"));
+                    }
+                    row => own |= row.is_some(),
+                }
+            }
+            if own {
+                return Ok(());
+            }
             let agents = [settled.get("agent"), payload.get("executor")];
             for id in agents.into_iter().flatten().filter_map(|a| text(a, "id")) {
                 let mut parts = id.splitn(3, '/');
@@ -265,11 +334,16 @@ pub(crate) fn check_about(
             let ok = st.get(Collection::Prs, about).is_some_and(|p| {
                 owns(p) || waits && p.get("handed_by").and_then(Value::as_str) == Some(me)
             });
-            if ok {
-                Ok(())
-            } else {
-                deny(&format!("it is no tracked PR of {me}"))
+            if !ok {
+                return deny(&format!("it is no tracked PR of {me}"));
             }
+            if ["url", "pr"]
+                .iter()
+                .any(|k| text(payload, k).is_some_and(|u| u != about))
+            {
+                return deny("its payload names another PR");
+            }
+            Ok(())
         }
         _ => Ok(()),
     }
@@ -439,11 +513,14 @@ fn domain(
                     && is(r.before, "name")
                     && thread_fields_only(r)
             }
-            Collection::Decisions | Collection::Todos => match (r.before, r.after) {
-                (None, a) => is(a, "owner"),
-                (b, None) => is(b, "owner"),
-                (b, a) => is(b, "owner") && is(a, "owner") && same(b, a, "domain"),
-            },
+            Collection::Decisions | Collection::Todos => {
+                keeps_progress(r.before, r.after)
+                    && match (r.before, r.after) {
+                        (None, a) => is(a, "owner"),
+                        (b, None) => is(b, "owner"),
+                        (b, a) => is(b, "owner") && is(a, "owner") && same(b, a, "domain"),
+                    }
+            }
             Collection::Prs => pr(dom, before, r),
             Collection::Spend | Collection::Changes => {
                 r.before.is_none() && (r.coll != Collection::Spend || is(r.after, "domain"))
@@ -555,7 +632,10 @@ fn pr(dom: &str, before: &State, r: &RecordChange<'_>) -> bool {
                 && b.get("garita").and_then(|g| g.get("source")) != Some(&"recorded".into())
         });
     };
-    if !keeps_verdict(r.before, after) {
+    if !keeps_verdict(r.before, after)
+        || !keeps_facts(r.before, after)
+        || !keeps_name(r.before, after)
+    {
         return false;
     }
     if let Some(b) = r.before {
@@ -569,10 +649,12 @@ fn pr(dom: &str, before: &State, r: &RecordChange<'_>) -> bool {
         return false;
     }
     match owner(Some(after)) {
-        Some(o) if o == dom => PR_WAITS.iter().all(|k| {
-            r.before.and_then(|b| b.get(*k)) == after.get(*k)
-                || after.get(*k).is_none_or(Value::is_null)
-        }),
+        Some(o) if o == dom => {
+            same(r.before, Some(after), "handed_by")
+                && PR_WAITS.iter().all(|k| {
+                    same(r.before, Some(after), k) || after.get(*k).is_none_or(Value::is_null)
+                })
+        }
         Some(target) => {
             let repo = after
                 .get("repo")
@@ -599,6 +681,67 @@ const PR_VERDICT: [&str; 6] = [
     "files",
     "overridden",
 ];
+
+/// The `pr` fields read from GitHub, which decide what another PR's `after` or `hold` still waits
+/// on, whether the PR is on the person's page and which receipts are for its head.
+const PR_FACTS: [&str; 3] = ["state", "merged_at", "head"];
+
+/// Puts in `garita.by` who gave a PR's verdict: the actor of the write that last changed it. The
+/// page names itself there when it takes a verdict as its own, and any other `by` is undone.
+pub(crate) fn verdict_by(actor: &Actor, was: Option<&Value>, pr: &mut Value) {
+    let by = |p: Option<&Value>| p.and_then(|p| p.get("garita")?.get("by")).cloned();
+    let core = |p: Option<&Value>| {
+        let mut garita = p.and_then(|p| p.get("garita")).cloned();
+        if let Some(Value::Object(g)) = &mut garita {
+            g.shift_remove("by");
+        }
+        let of = |k: &str| p.and_then(|p| p.get(k)).cloned();
+        (of("class"), of("needs_person"), garita)
+    };
+    let (old, given) = (by(was), by(Some(pr)));
+    let page = matches!(actor, Actor::Kit(k) if k == "page");
+    let own = Some(Value::String(actor.to_string()));
+    let now = if page && given == own {
+        own
+    } else if page || was.is_some() && core(was) == core(Some(pr)) {
+        old
+    } else {
+        own
+    };
+    let Some(g) = pr.get_mut("garita").and_then(Value::as_object_mut) else {
+        return;
+    };
+    match now {
+        Some(v) => g.insert("by".into(), v),
+        None => g.shift_remove("by"),
+    };
+}
+
+/// Whether a domain's change leaves what GitHub said alone.
+fn keeps_facts(before: Option<&Value>, after: &Value) -> bool {
+    let set =
+        |d: Option<&Value>, k: &str| d.and_then(|d| d.get(k)).filter(|v| !v.is_null()).cloned();
+    PR_FACTS
+        .iter()
+        .all(|k| set(before, k) == set(Some(after), k))
+}
+
+/// Whether a domain's change leaves which PR the row is: a row it adds is the PR its URL names.
+fn keeps_name(before: Option<&Value>, after: &Value) -> bool {
+    if before.is_some() {
+        return ["repo", "number"]
+            .iter()
+            .all(|k| same(before, Some(after), k));
+    }
+    let text = |k: &str| after.get(k).and_then(Value::as_str).unwrap_or_default();
+    let number = after.get("number").and_then(Value::as_u64).unwrap_or(0);
+    text("url")
+        .strip_prefix(&format!(
+            "https://github.com/{}/pull/{number}",
+            text("repo")
+        ))
+        .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit()))
+}
 
 /// Whether a domain's change leaves the verdict alone, and skips no gate but by the gate's rule.
 fn keeps_verdict(before: Option<&Value>, after: &Value) -> bool {

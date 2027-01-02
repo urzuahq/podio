@@ -823,8 +823,10 @@ fn pr_index(st: &mut State, url: &str, actor: &Actor) -> Result<usize, String> {
 }
 
 /// The PR's class at `head`; None when its verdict is for another head, or is only a domain's word.
-fn class_of(rec: &Value, head: &str) -> Option<String> {
-    if !super::verdict::counts(rec, head) {
+/// For the page, also when the verdict isn't its own.
+fn class_of(actor: &Actor, rec: &Value, head: &str) -> Option<String> {
+    let page = matches!(actor, Actor::Kit(k) if k == "page");
+    if !(super::verdict::counts(rec, head) && (!page || super::verdict::by_page(rec, head))) {
         return None;
     }
     ["user_class", "class"]
@@ -912,7 +914,7 @@ fn compute(st: &mut State, actor: &Actor, p: &Pass<'_>, fetch: &mut Fetch<'_>) -
         Err(e) => return Outcome::Refused(e),
     };
     let rec = &st.list(Collection::Prs)[i];
-    let klass = class_of(rec, &pr.head);
+    let klass = class_of(actor, rec, &pr.head);
     let old: HashMap<String, Map<String, Value>> = entries_at(rec, &pr.head)
         .into_iter()
         .map(|(n, e)| (n.clone(), e.clone()))
@@ -1029,7 +1031,7 @@ fn evaluate(
         Ok(i) => st.list(Collection::Prs)[i].clone(),
         Err(e) => return Ok(Err(e)),
     };
-    let klass = class_of(&rec, &pr.head);
+    let klass = class_of(actor, &rec, &pr.head);
     let paths = if gates.iter().any(|g| g.when.code_only) {
         match changed_paths(&pr.repo, pr.number) {
             Ok(p) => Some(p),
