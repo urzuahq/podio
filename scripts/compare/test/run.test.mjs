@@ -92,12 +92,18 @@ test("grading puts back the start's tests and cargo's settings, and leaves the a
   writeFileSync(join(tests, "serve.rs"), "");
   rmSync(join(tests, "records.rs"));
   for (const f of ["mine.rs", "hidden_292.rs"]) writeFileSync(join(tests, f), "mine");
+  for (const d of ["serve", "ours"]) {
+    mkdirSync(join(tests, d), { recursive: true });
+    for (const f of ["main.rs", "part.rs"]) writeFileSync(join(tests, d, f), "mine");
+  }
   mkdirSync(join(work, ".cargo"));
   writeFileSync(join(work, ".cargo/config.toml"), "[env]\nPODIO_TEST_BROKER = '1'\n");
   await startsTests(work, job);
   assert.equal(readFileSync(join(tests, "serve.rs"), "utf8"), was);
   const left = readdirSync(tests);
   assert.ok(left.includes("records.rs") && left.includes("mine.rs") && !left.includes("hidden_292.rs"));
+  assert.ok(!readdirSync(join(tests, "serve")).includes("main.rs") && readdirSync(join(tests, "serve")).includes("part.rs"));
+  assert.ok(readdirSync(join(tests, "ours")).includes("main.rs"));
   assert.ok(!readdirSync(work).includes(".cargo"));
 });
 

@@ -1,9 +1,9 @@
 #!/usr/bin/env node
-// Runs a job's tests on a folder, in the agents' box. Its own two commands show what the tests are worth
-// before any agent is graded by them, and write it beside the job:
-//   grade.mjs hidden <pull request>     each hidden test fails on the start and passes five times on the merged change
-//   grade.mjs existing <pull request>   which of the start's integration tests pass on both, by the rule at `list`
+// Runs a job's tests on a folder, in the agents' box. Its own commands:
+//   grade.mjs hidden <pull request>     shows that each hidden test fails on the start and passes five times on the
+//                                       merged change, and writes it beside the job
 //   grade.mjs again <a run's folder>    grades a run from its change.patch when that failed after it was played
+// lists.mjs writes which of the existing tests count, by the rule at `list`.
 
 import { execFileSync } from "node:child_process";
 import { appendFileSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -47,7 +47,8 @@ export async function begin(work) {
 export const change = (work, start) =>
   must({ work, readOnly: true }, "mkdir /tmp/g && tar x -C /tmp/g && export GIT_DIR=/tmp/g/.git GIT_WORK_TREE=/work && git add -A -- . ':!target' && git diff --cached --binary HEAD", start);
 
-const testFiles = (job) => startsFiles(job).filter((f) => /^crates\/[^/]+\/tests\/[^/]+\.rs$/.test(f));
+const TEST_FILE = /^crates\/[^/]+\/tests\/[^/]+\.rs$/;
+const testFiles = (job) => startsFiles(job).filter((f) => TEST_FILE.test(f));
 const patchOf = (job) => readFileSync(join(HERE, "jobs", String(job.pr), "hidden.patch"));
 const apply = (work, patch) => must({ work }, "GIT_CEILING_DIRECTORIES=/ git apply --allow-empty -", patch);
 const startsFiles = (job) => execFileSync("git", ["-C", REPO, "ls-tree", "-rz", "--name-only", job.start], { encoding: "utf8" })
@@ -55,11 +56,13 @@ const startsFiles = (job) => execFileSync("git", ["-C", REPO, "ls-tree", "-rz", 
 
 /// Puts every integration test back as it was at the start, so that nobody is graded by tests they
 /// changed, and cargo's settings, which could make tests skip themselves. Test files of the agent's
-/// own stay: its Cargo.toml may name them, and cargo refuses to build without them.
+/// own stay: its Cargo.toml may name them, and cargo refuses to build without them. Only a
+/// <test>/main.rs beside one put back goes: cargo refuses two tests of one name.
 export async function startsTests(work, job) {
   const files = startsFiles(job);
   const added = [...patchOf(job).toString().matchAll(/^\+\+\+ b\/(.+)$/gm)].map((m) => m[1]);
-  await must({ work }, "xargs -0 rm -rf --", [".cargo", ...files, ...added].join("\0"));
+  const twins = [...files, ...added].filter((f) => TEST_FILE.test(f)).map((f) => f.replace(/\.rs$/, "/main.rs"));
+  await must({ work }, "xargs -0 rm -rf --", [".cargo", ...files, ...added, ...twins].join("\0"));
   await must({ work }, "tar xm", archive(job.start, ...files));
 }
 
@@ -206,6 +209,7 @@ async function again(folder) {
   const result = JSON.parse(readFileSync(file, "utf8"));
   if (result.grade) throw new Error(`${result.name} has its grade`);
   result.grade = await grade(readFileSync(join(folder, "change.patch")), jobAt(result.name.split(":")[0]), (out) => appendFileSync(join(folder, "hidden.txt"), out));
+  delete result.ungraded;
   writeFileSync(file, JSON.stringify(result, null, 2) + "\n");
   console.log(`${result.name}: ${result.grade.score} of ${result.grade.of}`);
 }
@@ -215,11 +219,6 @@ export const note = (pr, name, value) => writeFileSync(join(HERE, "jobs", String
 async function main([what, pr]) {
   if (what === "again") return again(pr);
   const job = jobAt(pr);
-  if (what === "existing") {
-    const { keep, of, unsteady, saved } = await list(job);
-    note(pr, "existing.json", keep);
-    return console.log(`${pr}: ${keep.length} of ${of} count, ${saved.length} by their second set`, unsteady);
-  }
   const [start, merged] = [await checkout(job.start), await checkout(job.merged)];
   try {
     if (what === "hidden") {
@@ -233,7 +232,7 @@ async function main([what, pr]) {
       const bad = tests.filter((t) => t.start !== "failed" || t.merged !== `${TIMES} of ${TIMES}`);
       console.log(`${pr}: ${tests.length - bad.length} of ${tests.length} hold`, bad);
       process.exitCode = bad.length ? 1 : 0;
-    } else throw new Error("say hidden or existing");
+    } else throw new Error("say hidden or again");
   } finally {
     for (const w of [start, merged]) rmSync(w, { recursive: true, force: true });
   }
