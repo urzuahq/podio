@@ -9519,6 +9519,318 @@ fn a_brokered_page_never_opens_a_store_and_the_broker_writes_only_what_the_page_
     let _ = other.wait();
 }
 
+/// An envelope of kind `kit` as the page's own process can make one: signed with the page's key,
+/// over whatever action it likes.
+fn page_signed(e: &Env, actor: &str, action: &Value) -> Value {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+    use base64::Engine as _;
+    use ed25519_dalek::Signer as _;
+    static N: AtomicU64 = AtomicU64::new(0);
+    let raw = fs::read(e.dir.join("home/.config/podio/page-key")).unwrap();
+    let seed: [u8; 32] = B64.decode(raw.trim_ascii()).unwrap().try_into().unwrap();
+    let key = ed25519_dalek::SigningKey::from_bytes(&seed);
+    let at = chrono::DateTime::from_timestamp(now_secs(), 0).unwrap();
+    let mut env = json!({"v": 1, "scope": "t", "kind": "kit", "login": actor, "origin": "",
+        "at": format!("{at:?}"), "nonce": format!("page-made-{}", N.fetch_add(1, Ordering::Relaxed)),
+        "action": action});
+    let mut bytes = b"podio-page-v1:".to_vec();
+    bytes.extend(podio_contracts::jcs::canonicalize(&env).unwrap());
+    env["page"] = json!({
+        "key": format!("ed25519:{}", B64.encode(key.verifying_key().as_bytes())),
+        "sig": B64.encode(key.sign(&bytes).to_bytes())});
+    env
+}
+
+/// The patch that makes `change` to the store, as a page's store sends it.
+fn patch_of(e: &Env, actor: &str, env: &Value, change: impl FnOnce(&mut State)) -> Value {
+    let sum = podio_state::remote::digest;
+    let before = e.state();
+    let mut after = before.clone();
+    change(&mut after);
+    let (mut colls, mut meta) = (json!({}), json!({}));
+    for c in [Collection::Decisions, Collection::Todos, Collection::Inbox] {
+        for d in after.list(c) {
+            let was = before.list(c).iter().find(|b| b["id"] == d["id"]);
+            if was != Some(d) {
+                colls[c.name()]["docs"][d["id"].to_string()] =
+                    json!({"before": was.map(sum), "after": d});
+            }
+        }
+    }
+    for (k, v) in &after.meta {
+        let was = before.meta.get(k);
+        if was != Some(v) {
+            meta[k] = json!({"before": sum(&json!({"present": was.is_some(), "value": was})), "after": v});
+        }
+    }
+    json!({"op": "patch", "actor": actor, "patch": {"colls": colls, "meta": meta}, "seen": [],
+        "events": [], "dry_run": false, "envelope": env})
+}
+
+/// The envelope of the newest recorded page action of `kind`.
+fn recorded(e: &Env, kind: &str) -> Value {
+    let all = e.store().events(Some("page.action"), 0).unwrap();
+    let last = all.iter().rev().find(|x| x.payload["kind"] == kind);
+    last.unwrap_or_else(|| panic!("no {kind} recorded"))
+        .payload
+        .clone()
+}
+
+fn answered(st: &mut State, id: i64, reply: &str) {
+    let all = st.list_mut(Collection::Decisions);
+    let d = all.iter_mut().find(|d| d["id"] == id).unwrap();
+    d["answer"] = json!(reply);
+    d["answered_at"] = json!("2026-12-30T00:00:00+00:00");
+    d["via"] = json!("page");
+    d["by"] = json!(ME);
+    d["auth"] = json!("passkey-stepup");
+}
+
+#[test]
+fn a_policy_answer_reaches_the_store_only_with_an_assertion_over_that_decision_and_reply() {
+    let e = Env::new();
+    e.brokered.set(true);
+    github_pr(&e, HEAD, "APPROVED", true);
+    let merged = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    let ask = || {
+        let r = e.ok("central", &["config", "deploy=auto"]);
+        r["awaiting_page"][0]["decision"].as_i64().unwrap()
+    };
+    let first = ask();
+    let (s, mut a) = signed_in(&e);
+    checked_card(&s, &format!("todo:{merged}"));
+    let body = merge_body(&s, merged, HEAD, false);
+    let r = s.post("/merge", s.step_up(&mut a, "/merge", &body));
+    assert_eq!(r.status, 200, "{}", r.text);
+    let keep =
+        json!({"id": first, "reply": "keep ask", "card": s.card_id(&format!("decision:{first}"))});
+    let r = s.post("/answer", s.step_up(&mut a, "/answer", &keep));
+    assert_eq!(r.status, 200, "{}", r.text);
+    let second = ask();
+    // The first decision is open again, its "keep ask" still signed.
+    e.edit(|st| {
+        let all = st.list_mut(Collection::Decisions);
+        let d = all.iter_mut().find(|d| d["id"] == first).unwrap();
+        for k in ["answer", "answered_at", "via", "by", "auth", "applied_at"] {
+            d.as_object_mut().unwrap().remove(k);
+        }
+    });
+
+    let sock = e.dir.join("run/t/page.sock");
+    let me = format!("user/{ME}");
+    let (tap, kept) = (recorded(&e, "merge"), recorded(&e, "answer"));
+    assert!(tap["assertion"].is_object() && kept["assertion"].is_object());
+    let later = |on: &Value| page_signed(&e, &me, &json!({"op": "patch", "for": null, "on": on}));
+    let goes_on = |on: &Value| {
+        page_signed(
+            &e,
+            &me,
+            &json!({"op": "patch", "for": on["nonce"], "on": on}),
+        )
+    };
+    let own = page_signed(
+        &e,
+        "kit/page",
+        &json!({"op": "patch", "for": null, "on": tap}),
+    );
+    let apply = |id: i64| {
+        move |st: &mut State| {
+            answered(st, id, "apply");
+            st.meta.insert("deploy".into(), json!("auto"));
+        }
+    };
+    let only_setting = |st: &mut State| {
+        st.meta.insert("deploy".into(), json!("auto"));
+    };
+    let cases = [
+        (
+            "an old merge tap",
+            patch_of(&e, &me, &later(&tap), apply(second)),
+        ),
+        (
+            "a running merge",
+            patch_of(&e, &me, &goes_on(&tap), apply(second)),
+        ),
+        (
+            "the merge's own envelope",
+            patch_of(&e, &me, &tap, apply(second)),
+        ),
+        (
+            "an old answer",
+            patch_of(&e, &me, &later(&kept), apply(first)),
+        ),
+        (
+            "another reply",
+            patch_of(&e, &me, &goes_on(&kept), apply(first)),
+        ),
+        (
+            "another decision",
+            patch_of(&e, &me, &goes_on(&kept), apply(second)),
+        ),
+        ("no decision", patch_of(&e, &me, &later(&tap), only_setting)),
+        (
+            "the page's own write",
+            patch_of(&e, "kit/page", &own, apply(second)),
+        ),
+        (
+            "the page's own setting",
+            patch_of(&e, "kit/page", &own, only_setting),
+        ),
+    ];
+    let took: Vec<&str> = cases
+        .iter()
+        .filter(|(what, req)| {
+            let mut trial = req.clone();
+            trial["dry_run"] = json!(true);
+            let r = ask_broker(&sock, &trial).unwrap();
+            eprintln!("{what}: {r}");
+            r.get("ok").is_some()
+        })
+        .map(|(what, _)| *what)
+        .collect();
+    let r = ask_broker(&sock, &cases[0].1).unwrap();
+    let deploy = e.ok("central", &["policy"])["deploy"].clone();
+    assert_eq!((took, deploy), (vec![], json!("ask")), "{r}");
+}
+
+fn settle_done(st: &mut State, id: i64) {
+    let all = st.list_mut(Collection::Todos);
+    let t = all.iter_mut().find(|t| t["id"] == id).unwrap();
+    t["done_at"] = json!("2026-12-30T00:00:00+00:00");
+    t["done_via"] = json!("page");
+    t["done_by"] = json!(ME);
+    t["done_auth"] = json!("passkey-stepup");
+}
+
+#[test]
+fn a_later_step_writes_only_what_the_kept_tap_names() {
+    let e = Env::new();
+    e.brokered.set(true);
+    let (_s, _a, id) = queued_merge(&e);
+    let other = merge_todo(&e, 8, HEAD, "standard", &json!({}));
+    let plain = add_todo(&e, "Turn on branch protection", &json!({"domain": "api"}));
+    let sock = e.dir.join("run/t/page.sock");
+    let me = format!("user/{ME}");
+    let tap = rate_held(&e, id)["envelope"].clone();
+    let env = || page_signed(&e, &me, &json!({"op": "patch", "for": null, "on": tap}));
+    let trial = |change: &dyn Fn(&mut State)| {
+        let mut req = patch_of(&e, &me, &env(), change);
+        req["dry_run"] = json!(true);
+        ask_broker(&sock, &req).unwrap()
+    };
+    let covered = |r: &Value| r.get("ok").is_some();
+    let merge_of = |st: &mut State, id: i64, k: &str, v: Value| {
+        let all = st.list_mut(Collection::Todos);
+        all.iter_mut().find(|t| t["id"] == id).unwrap()["merge"][k] = v;
+    };
+    let inbox = |about: String| {
+        move |st: &mut State| {
+            let n = st.next_id();
+            st.list_mut(Collection::Inbox).push(
+                json!({"id": n, "from": format!("user (page, {ME})"), "kind": "fyi",
+                "ref": about, "at": "2026-12-30T00:00:00+00:00", "summary": "s", "text": "t"}),
+            );
+        }
+    };
+    let kept = json!({"by": ME, "head": HEAD, "at": "2026-12-30T00:00:00+00:00"});
+    let mut elsewhere = kept.clone();
+    elsewhere["head"] = json!("b".repeat(40));
+
+    for (what, r) in [
+        ("settles its task", trial(&|st| settle_done(st, id))),
+        (
+            "hands it to GitHub",
+            trial(&|st| merge_of(st, id, "queued", kept.clone())),
+        ),
+        ("tells central", trial(&inbox(format!("task {id}")))),
+    ] {
+        assert!(covered(&r), "{what}: {r}");
+    }
+    for (what, r) in [
+        ("another PR's task", trial(&|st| settle_done(st, other))),
+        (
+            "a task of another kind",
+            trial(&|st| settle_done(st, plain)),
+        ),
+        (
+            "another head",
+            trial(&|st| merge_of(st, id, "queued", elsewhere.clone())),
+        ),
+        (
+            "the PR it names",
+            trial(&|st| merge_of(st, id, "url", json!("https://github.com/o/r/pull/9"))),
+        ),
+        (
+            "the checks it clears",
+            trial(&|st| merge_of(st, id, "approval_clears", json!(["ci"]))),
+        ),
+        (
+            "word of another task",
+            trial(&inbox(format!("task {other}"))),
+        ),
+        (
+            "the page's login list",
+            trial(&|st| drop(st.meta.insert("release".into(), json!("auto")))),
+        ),
+    ] {
+        assert!(!covered(&r), "{what}: {r}");
+    }
+
+    let log = |kind: &str, key: &str, payload: Value| {
+        let env = page_signed(&e, &me, &json!({"op": "event", "for": null, "on": tap}));
+        ask_broker(
+            &sock,
+            &json!({"op": "event", "actor": me, "kind": kind, "key": key,
+            "payload": payload, "envelope": env}),
+        )
+        .unwrap()
+    };
+    let pr8 = "https://github.com/o/r/pull/8";
+    let of = |todo: i64| json!({"todo": todo, "head": HEAD, "by": ME});
+    for (what, r) in [
+        ("another task's merge", log("merge.done", pr8, of(other))),
+        ("its task, another PR", log("merge.done", pr8, of(id))),
+        ("an acceptance", log("accept.run", PR7, of(id))),
+        ("a gate", log("gate.state", PR7, of(id))),
+        (
+            "someone else's",
+            log(
+                "merge.failed",
+                PR7,
+                json!({"todo": id, "head": HEAD, "by": "you"}),
+            ),
+        ),
+    ] {
+        assert!(!covered(&r), "{what}: {r}");
+    }
+    assert!(covered(&log("merge.failed", PR7, of(id))));
+}
+
+#[test]
+fn a_brokered_page_settles_a_task_merged_by_hand_after_its_approval_was_over() {
+    let e = Env::new();
+    e.brokered.set(true);
+    github_pr(&e, HEAD, "REVIEW_REQUIRED", false);
+    let id = merge_todo(&e, 7, HEAD, "standard", &json!({}));
+    let (s, mut a) = signed_in_with(&e, &[("PODIO_MERGE_WATCH_EVERY", "1")]);
+    checked_card(&s, &format!("todo:{id}"));
+    let body = json!({"todo": id, "head": HEAD, "card": s.card_id(&format!("todo:{id}"))});
+    red_check(&e);
+    let r = s.post("/approve-merge", s.step_up(&mut a, "/approve-merge", &body));
+    assert_eq!(r.status, 202, "{}", r.text);
+    e.edit(|st| {
+        let aw = &mut first_merge(st)["awaiting"];
+        aw["failed"] = json!("ci still red");
+        aw["told"] = json!({"at": utc_ago(1), "cause": "checks", "why": "ci still red"});
+    });
+    github_pr(&e, HEAD, "APPROVED", true);
+    assert!(
+        eventually(|| todo_of(&e, id)["done_at"].is_string()),
+        "{}",
+        todo_of(&e, id)
+    );
+}
+
 #[test]
 fn a_brokered_page_never_carries_out_a_queued_merge_its_person_did_not_sign() {
     let e = Env::new();

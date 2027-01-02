@@ -11,9 +11,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use podio_state::remote::Remote;
-use podio_state::{Collection, Error, Store};
+use podio_state::{Collection, Error, State, Store};
 use serde_json::{json, Value};
 
+use super::covers::{self, Signed};
 use super::envelope::{self, PageKey};
 use crate::records::clock;
 use crate::scope::Ctx;
@@ -213,7 +214,7 @@ pub(crate) fn any_action(_: &Value) -> bool {
 }
 
 /// Whether an action's body names task `id` at `head`: on its own, or in a batch's items.
-fn names_task(action: &Value, id: &str, head: &str) -> bool {
+pub(super) fn names_task(action: &Value, id: &str, head: &str) -> bool {
     let text = |v: &Value| match v {
         Value::String(s) => Some(s.clone()),
         Value::Number(n) => Some(n.to_string()),
@@ -663,7 +664,8 @@ fn allowed(store: &Store, req: &Value, public: &envelope::Public) -> Result<(), 
 }
 
 /// The checks every write passes after its actor's: the person's passkey where the action needs
-/// it, and a page action recorded with its own envelope.
+/// it, that the action covers what the write does, and a page action recorded with its own
+/// envelope.
 fn check_tail(
     store: &Store,
     req: &Value,
@@ -671,21 +673,39 @@ fn check_tail(
     public: &envelope::Public,
     kind: &str,
 ) -> Result<(), String> {
-    let asserted = || {
-        envelope::check_assertion(env, public) == "ok"
-            || (kind == "kit" && envelope::check_assertion(&env["action"]["on"], public) == "ok")
-    };
-    if ASSERTED.contains(&kind) && !asserted() {
+    let on = &env["action"]["on"];
+    let signed = if kind == "kit" { on } else { env };
+    let asserted = envelope::check_assertion(signed, public) == "ok";
+    if ASSERTED.contains(&kind) && !asserted {
         return Err(format!(
             "refused: {kind} needs the person's passkey over this action"
         ));
     }
-    if req["op"] == "patch" && answers_policy(store, &req["patch"])? && !asserted() {
-        return Err("refused: a policy answer needs the person's passkey over it".into());
+    let own = page_own(req["actor"].as_str().unwrap_or_default());
+    let act = Signed {
+        login: signed["login"].as_str().unwrap_or_default(),
+        kind: signed["kind"].as_str().unwrap_or_default(),
+        action: &signed["action"],
+        asserted,
+        later: kind == "kit" && env["action"]["for"].is_null(),
+    };
+    let st = store.read().map_err(|e| e.to_string())?;
+    if req["op"] == "patch" {
+        let after = podio_state::remote::patched(&st, &req["patch"]).map_err(|e| e.to_string())?;
+        if !own {
+            act.covers_patch(&st, &after)?;
+        } else if answers_policy(&st, &after) || covers::sets_policy(&st, &after) {
+            return Err("refused: a policy answer needs the person's passkey over it".into());
+        }
     }
-    let mut with_patch = req["events"].as_array().into_iter().flatten();
-    if with_patch.any(|e| e["kind"] == envelope::EVENT) {
-        return Err("refused: a page action is recorded on its own".into());
+    for e in req["events"].as_array().into_iter().flatten() {
+        if e["kind"] == envelope::EVENT {
+            return Err("refused: a page action is recorded on its own".into());
+        }
+        if !own {
+            let what = e["kind"].as_str().unwrap_or_default();
+            act.covers_event(&st, what, e["key"].as_str(), &e["payload"])?;
+        }
     }
     if req["op"] == "event" && req["kind"] == envelope::EVENT {
         // Its own envelope, or (written late) the page's continuation over it.
@@ -705,24 +725,22 @@ fn check_tail(
         if seen {
             return Err("refused: this page action is already recorded".into());
         }
+    } else if req["op"] == "event" && !own {
+        let what = req["kind"].as_str().unwrap_or_default();
+        act.covers_event(&st, what, req["key"].as_str(), &req["payload"])?;
     }
     Ok(())
 }
 
-/// Whether a patch changes a policy decision, judged on what the store holds after it: one that drops
-/// the `policy` mark, or the whole decision, changes it too.
-fn answers_policy(store: &Store, patch: &Value) -> Result<bool, String> {
+/// Whether a write changes a policy decision: one that drops the `policy` mark, or the whole
+/// decision, changes it too.
+fn answers_policy(before: &State, after: &State) -> bool {
     let c = Collection::Decisions;
-    if patch["colls"].get(c.name()).is_none() {
-        return Ok(false);
-    }
-    let before = store.read().map_err(|e| e.to_string())?;
-    let after = podio_state::remote::patched(&before, patch).map_err(|e| e.to_string())?;
     let (was, is) = (before.list(c), after.list(c));
     let made = is.iter().filter(|d| !was.contains(d));
     let undone = was.iter().filter(|d| !is.contains(d));
     let policy = |d: &Value| d.get("policy").is_some_and(|p| !p.is_null());
-    Ok(made.chain(undone).any(policy))
+    made.chain(undone).any(policy)
 }
 
 #[cfg(test)]
@@ -809,7 +827,11 @@ mod tests {
             })
             .unwrap();
         let now = store.list(Collection::Decisions).unwrap();
-        let of = |p: Value| answers_policy(&store, &json!({"colls": {"decisions": p}, "meta": {}}));
+        let st = store.read().unwrap();
+        let of = |p: Value| {
+            let p = json!({"colls": {"decisions": p}, "meta": {}});
+            podio_state::remote::patched(&st, &p).map(|after| answers_policy(&st, &after))
+        };
         let sum = podio_state::remote::digest;
         let (one, two) = (sum(&now[0]), sum(&now[1]));
         let mut marked = doc(2);
@@ -831,7 +853,7 @@ mod tests {
                 false,
             ),
         ] {
-            assert_eq!(of(p.clone()), Ok(is), "{p}");
+            assert_eq!(of(p.clone()).unwrap(), is, "{p}");
         }
         let before = sum(&json!(now));
         for (after, is) in [
@@ -839,7 +861,7 @@ mod tests {
             (json!([now[1]]), true),
             (json!([now[1], now[0]]), false),
         ] {
-            assert_eq!(of(json!({"before": before, "after": after})), Ok(is));
+            assert_eq!(of(json!({"before": before, "after": after})).unwrap(), is);
         }
         assert!(of(json!({"before": before})).is_err());
         assert!(of(json!({"docs": "x"})).is_err());

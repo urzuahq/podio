@@ -116,6 +116,12 @@ pub(super) struct MergeTodo {
     class: String,
 }
 
+impl MergeTodo {
+    pub(super) fn approve_only(&self) -> bool {
+        is_set(self.m.get("approve_only"))
+    }
+}
+
 pub(super) fn merge_todo(st: &State, id: &str) -> Result<MergeTodo, Outcome> {
     let Some(i) = find(st, Collection::Todos, id) else {
         return Err(no(404, "no such task"));
