@@ -17,7 +17,7 @@ use super::github::{
     config_label, config_paths, gh_read, page_section, repo_config_found, run_bounded_input,
     yaml11_bool,
 };
-use crate::proof::{git, git_bare, no_repo_code, origin_repo, repo_arg, tool_env};
+use crate::proof::{git_bare, no_repo_code, origin_repo, repo_arg, tool_env};
 
 /// The largest patch an Apply card holds; the page refuses anything bigger.
 const APPLY_MAX: usize = 64 * 1024;
@@ -69,10 +69,9 @@ fn default_branch(path: &Path, repo: &str) -> Option<String> {
     if ok && !so.trim().is_empty() {
         return Some(so.trim().to_string());
     }
-    let (ok, so, _) = git(
+    let (ok, so, _) = git_bare(
         path,
         &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
-        &[],
         GIT_TIMEOUT,
     );
     (ok && !so.is_empty()).then(|| so.strip_prefix("origin/").unwrap_or(&so).to_string())
@@ -604,23 +603,17 @@ fn bootstrap_problem(repo: &str, setup: &Bootstrap, files: &[String]) -> Option<
 
 fn fetch_branch(path: &Path, branch: &str) -> Result<String, String> {
     let refspec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
-    let (ok, _, err) = git(
-        path,
-        &["fetch", "--quiet", "origin", &refspec],
-        &[],
-        GIT_TIMEOUT,
-    );
+    let (ok, _, err) = git_bare(path, &["fetch", "--quiet", "origin", &refspec], GIT_TIMEOUT);
     if !ok {
         return Err(format!("fetch failed: {err}"));
     }
-    let (ok, so, err) = git(
+    let (ok, so, err) = git_bare(
         path,
         &[
             "rev-parse",
             "--verify",
             &format!("refs/remotes/origin/{branch}^{{commit}}"),
         ],
-        &[],
         GIT_TIMEOUT,
     );
     if ok {
@@ -632,7 +625,7 @@ fn fetch_branch(path: &Path, branch: &str) -> Result<String, String> {
 
 /// The branch tip on origin, else (a new branch) the default branch's tip, and whether it is new.
 fn apply_base(path: &Path, branch: &str, default: &str) -> Result<(String, bool), String> {
-    let (ok, so, err) = git(
+    let (ok, so, err) = git_bare(
         path,
         &[
             "ls-remote",
@@ -640,7 +633,6 @@ fn apply_base(path: &Path, branch: &str, default: &str) -> Result<(String, bool)
             "origin",
             &format!("refs/heads/{branch}"),
         ],
-        &[],
         GIT_TIMEOUT,
     );
     if !ok {
@@ -696,7 +688,8 @@ fn patch_applies(path: &Path, base: &str, patch: &str) -> Option<String> {
     .map(|e| format!("the patch doesn't apply: {e}"))
 }
 
-/// Runs git `steps` against a throwaway index; the last step's stdout, or the failing step's stderr.
+/// Runs git `steps`, without hooks or a file monitor, against a throwaway index; the last step's
+/// stdout, or the failing step's stderr.
 fn in_scratch_index(path: &Path, steps: &[(&[&str], Option<&str>)]) -> Result<String, String> {
     let tmp = Scratch::new("podio-apply-read-").map_err(|e| e.to_string())?;
     let index = tmp.0.join("index");
@@ -705,8 +698,7 @@ fn in_scratch_index(path: &Path, steps: &[(&[&str], Option<&str>)]) -> Result<St
         let mut cmd = Command::new("git");
         cmd.arg("-C").arg(path).args(args);
         // After tool_env, which clears the environment in an isolated page.
-        tool_env(&mut cmd);
-        cmd.env("GIT_INDEX_FILE", &index);
+        no_repo_code(tool_env(&mut cmd)).env("GIT_INDEX_FILE", &index);
         let (ok, so, se) =
             run_bounded_input(cmd, GIT_TIMEOUT, input.map(|i| i.as_bytes().to_vec()));
         if !ok {
@@ -902,7 +894,8 @@ fn judge_patch(
     super::judge::run(j, &ctx, &edits)
 }
 
-/// Runs git in `path` (with `index` as its index when given); its stdout bytes, or why it failed.
+/// Runs git in `path` (with `index` as its index when given), without hooks or a file monitor; its
+/// stdout bytes, or why it failed.
 fn git_bytes(
     path: &Path,
     args: &[&str],
@@ -912,7 +905,7 @@ fn git_bytes(
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(path).args(args);
     // After tool_env, which clears the environment in an isolated page.
-    tool_env(&mut cmd);
+    no_repo_code(tool_env(&mut cmd));
     if let Some(i) = index {
         cmd.env("GIT_INDEX_FILE", i);
     }
@@ -1504,6 +1497,7 @@ fn apply_on(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proof::git;
 
     #[test]
     fn record_paths_are_normalized_like_pathlib() {
@@ -1813,6 +1807,45 @@ mod tests {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         LOCK.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reading_a_card_runs_no_hook_monitor_or_filter_of_the_checkout() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = Fixture::new();
+        let patch = f.patch("one", "two\n");
+        let hooks = f.tmp.0.join("hooks");
+        let ran = f.tmp.0.join("ran");
+        std::fs::create_dir(&hooks).unwrap();
+        for name in ["reference-transaction", "post-index-change", "fsmonitor"] {
+            let hook = hooks.join(name);
+            let text = format!("#!/bin/sh\necho {name} >> {}\n", ran.display());
+            std::fs::write(&hook, text).unwrap();
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        sh(&f.repo, &["update-ref", "-d", "refs/remotes/origin/notes"]);
+        sh(&f.repo, &["config", "core.hooksPath", &shown(&hooks)]);
+        let attributes = f.repo.join(".git/info/attributes");
+        std::fs::write(attributes, "* filter=own\n").unwrap();
+        let filter = format!("echo filter >> {}; cat", ran.display());
+        for command in ["filter.own.smudge", "filter.own.clean"] {
+            sh(&f.repo, &["config", command, &filter]);
+        }
+        let monitor = shown(&hooks.join("fsmonitor"));
+        sh(&f.repo, &["config", "core.fsmonitor", &monitor]);
+        let tip = f.tip.as_str();
+        assert_eq!(
+            apply_base(&f.repo, "notes", "main"),
+            Ok((tip.to_string(), false))
+        );
+        assert_eq!(patch_applies(&f.repo, tip, &patch), None);
+        let two = patched_text(&f.repo, tip, &patch, "a.txt");
+        assert_eq!(two.as_deref().map(str::trim), Ok("two"));
+        assert_eq!(blob_at(&f.repo, tip, "a.txt"), Ok(Some(b"one\n".to_vec())));
+        let two = patched_bytes(&f.repo, tip, &patch, "a.txt");
+        assert_eq!(two, Ok(Some(b"two\n".to_vec())));
+        assert!(!ran.exists(), "{:?}", std::fs::read_to_string(&ran));
     }
 
     #[test]
