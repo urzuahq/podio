@@ -11780,8 +11780,53 @@ fn accept_and_apply_push_only_the_files_the_card_showed() {
 }
 
 #[test]
+fn accept_compares_what_it_pushes_with_the_branch_the_card_showed() {
+    let more = "echo more > extra.txt; git add extra.txt";
+    for (prepare, check, why) in [
+        (
+            format!("{more}; git commit -qm more"),
+            "git reset -q --soft HEAD~1",
+            "extra.txt is staged but the card doesn't name it",
+        ),
+        (
+            format!("{more}; git replace HEAD $(git commit-tree $(git write-tree) -m more)"),
+            "true",
+            "extra.txt changed outside the records",
+        ),
+        (
+            format!("{more}; git commit -qm more; echo $(git rev-parse HEAD HEAD~1) > $(git rev-parse --git-common-dir)/info/grafts"),
+            "git reset -q --soft HEAD~1",
+            "extra.txt is staged but the card doesn't name it",
+        ),
+    ] {
+        let e = Env::new();
+        let o = Origin::new(&e, true);
+        let id = o.todo(&e, &json!({}));
+        let sh = |c: &str| format!("sh -c '{c}'");
+        let cfg = json!({"page": {"accept": {"prepare": sh(&prepare), "check": sh(check)}}});
+        fs::write(
+            e.dir.join("gh/contents.json"),
+            json!({"content": base64_std(&cfg.to_string())}).to_string(),
+        )
+        .unwrap();
+        let (s, mut a) = signed_in(&e);
+        let body = accept_body(&accept_card(&s, id), id);
+        let tip = o.rev("rfc-5");
+        let r = s.post("/accept", s.step_up(&mut a, "/accept", &body));
+        assert_eq!(r.status, 409, "{prepare}: {}", r.text);
+        assert!(r.text.contains(why), "{prepare}: {}", r.text);
+        assert_eq!(o.rev("rfc-5"), tip, "{prepare}: nothing was pushed");
+    }
+}
+
+#[test]
 fn accept_and_apply_push_only_while_the_card_is_the_one_shown() {
-    for path in ["/accept", "/apply"] {
+    for (path, rewound) in [
+        ("/accept", false),
+        ("/apply", false),
+        ("/accept", true),
+        ("/apply", true),
+    ] {
         let e = Env::new();
         let stop = barrier(&e);
         let (bare, branch, id) = if path == "/accept" {
@@ -11811,6 +11856,17 @@ fn accept_and_apply_push_only_while_the_card_is_the_one_shown() {
         };
         let signed = s.step_up(&mut a, path, &body);
         let tip = out(&bare, &["rev-parse", branch]);
+        if rewound {
+            let back = out(&bare, &["rev-parse", &format!("{tip}~1")]);
+            let r = during(&e, &s, path, signed, || {
+                let at = format!("refs/heads/{branch}");
+                out(&bare, &["update-ref", &at, &back]);
+            });
+            assert_eq!(r.status, 409, "{path}: {}", r.text);
+            assert!(r.text.contains("push failed"), "{path}: {}", r.text);
+            assert_eq!(out(&bare, &["rev-parse", branch]), back, "{path}");
+            continue;
+        }
         let r = meanwhile(&e, &s, path, signed, |st| {
             reword(st, Collection::Todos, id, "Something else");
         });

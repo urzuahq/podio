@@ -42,7 +42,7 @@ pub(crate) fn counts(pr: &Value, head: &str) -> bool {
 const PAGE: &str = "kit/page";
 
 /// Whether the verdict recorded on `pr` is for `head` and the page's own. The store takes this `by`
-/// from the page alone, so a command can't claim it.
+/// from the page alone, and no command runs under a `kit/` name.
 pub(crate) fn by_page(pr: &Value, head: &str) -> bool {
     counts(pr, head) && text(&pr["garita"], "by") == Some(PAGE)
 }

@@ -104,8 +104,10 @@ pub(crate) fn git_bare(dir: &Path, args: &[&str], limit: Duration) -> (bool, Str
     finish(cmd, args, limit)
 }
 
-/// The same for every git that `cmd` itself starts. Runs after `tool_env`.
+/// The same for every git that `cmd` itself starts, which also reads each object as it is, whatever
+/// `refs/replace` holds. Runs after `tool_env`.
 pub(crate) fn no_repo_code(cmd: &mut Command) -> &mut Command {
+    cmd.env("GIT_NO_REPLACE_OBJECTS", "1");
     if crate::web::isolated::install().is_some() {
         // Its tool_env pins both already.
         return cmd;

@@ -1176,7 +1176,8 @@ fn apply_via(
             short(&tip)
         ));
     }
-    let commit = apply_on(&p, &tip, title, todo_id, by, via)?;
+    let lease = lease(p.branch, (!new).then_some(head));
+    let commit = apply_on(&p, &tip, &lease, title, todo_id, by, via)?;
     Ok(Applied {
         commit,
         repo: origin_of(&p.path).unwrap_or_default(),
@@ -1237,12 +1238,12 @@ fn any_outside(root: &Path, files: &[String]) -> Option<String> {
     files.iter().find_map(|f| outside(root, f))
 }
 
-/// The tree staged in `wt`. Refused when a staged path isn't one of `files`, or is a symlink or
-/// submodule.
-pub(crate) fn staged_tree(wt: &Path, files: &[String]) -> Result<String, String> {
+/// The tree staged in `wt`. Refused when a path that differs from `base` isn't one of `files`, or is
+/// a symlink or submodule.
+pub(crate) fn staged_tree(wt: &Path, base: &str, files: &[String]) -> Result<String, String> {
     let (ok, so, err) = git_bare(
         wt,
-        &["diff", "--cached", "--raw", "-z", "--no-renames"],
+        &["diff", "--cached", "--raw", "-z", "--no-renames", base],
         GIT_TIMEOUT,
     );
     if !ok {
@@ -1271,20 +1272,39 @@ pub(crate) fn staged_tree(wt: &Path, files: &[String]) -> Result<String, String>
     }
 }
 
-/// The commit checked out in `wt`. Refused unless it holds exactly `tree` and `base` is its parent.
+/// The commit checked out in `wt`. Refused unless it holds exactly `tree` and `base` is its parent,
+/// by the commit's own text: `.git/info/grafts` can give git another parent.
 pub(crate) fn commit_of(wt: &Path, base: &str, tree: &str) -> Result<String, String> {
-    let (ok, so, err) = git_bare(
-        wt,
-        &["rev-parse", "HEAD", "HEAD^@", "HEAD^{tree}"],
-        GIT_TIMEOUT,
-    );
-    if !ok {
-        return Err(format!("can't read the commit: {err}"));
+    let read = |args: &[&str]| {
+        let (ok, so, err) = git_bare(wt, args, GIT_TIMEOUT);
+        if ok {
+            Ok(so)
+        } else {
+            Err(format!("can't read the commit: {err}"))
+        }
+    };
+    let sha = read(&["rev-parse", "HEAD"])?;
+    let text = read(&["cat-file", "commit", &sha])?;
+    let of = |key: &str| -> Vec<&str> {
+        text.lines()
+            .take_while(|l| !l.is_empty())
+            .filter_map(|l| l.strip_prefix(key))
+            .collect()
+    };
+    if of("tree ") == [tree] && of("parent ") == [base] {
+        Ok(sha)
+    } else {
+        Err("the commit isn't the change the card showed; nothing was pushed".into())
     }
-    match so.lines().collect::<Vec<_>>().as_slice() {
-        [sha, parent, t] if *parent == base && *t == tree => Ok((*sha).to_string()),
-        _ => Err("the commit isn't the change the card showed; nothing was pushed".into()),
-    }
+}
+
+/// The push option that lets `branch` move only from `at`, its tip on origin when the card was
+/// checked; without `at`, only while origin has no such branch.
+pub(crate) fn lease(branch: &str, at: Option<&str>) -> String {
+    format!(
+        "--force-with-lease=refs/heads/{branch}:{}",
+        at.unwrap_or_default()
+    )
 }
 
 /// garita has no validate command; its doctor reads the config and reports a bad one as a config
@@ -1371,6 +1391,7 @@ pub(super) fn run_check(wt: &Path, check: &str) -> Option<String> {
 fn apply_on(
     p: &Plan<'_>,
     base: &str,
+    lease: &str,
     title: &str,
     todo_id: &str,
     by: &str,
@@ -1411,7 +1432,7 @@ fn apply_on(
             short(base)
         ));
     }
-    let tree = staged_tree(&wt.dir, &p.files)?;
+    let tree = staged_tree(&wt.dir, base, &p.files)?;
     if let Some(e) = any_outside(&root, &p.files) {
         return Err(e);
     }
@@ -1471,7 +1492,7 @@ fn apply_on(
     super::github::note_asked();
     let (ok, _, err) = git_bare(
         &wt.dir,
-        &["push", "--quiet", "--no-verify", "origin", &refspec],
+        &["push", "--quiet", "--no-verify", lease, "origin", &refspec],
         PUSH_TIMEOUT,
     );
     if !ok {
@@ -1756,7 +1777,9 @@ mod tests {
                 },
                 default: "main".to_string(),
             };
-            apply_on(&plan, &self.tip, "Edit a", "7", "me", Via::Page(&|| Ok(())))
+            let lease = lease("notes", Some(&self.tip));
+            let via = Via::Page(&|| Ok(()));
+            apply_on(&plan, &self.tip, &lease, "Edit a", "7", "me", via)
         }
 
         fn checkout(&self) -> [String; 5] {

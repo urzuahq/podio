@@ -295,7 +295,7 @@ A domain's lessons exist only as `domain.lesson` events. Older stores also hold 
 
 ## Actors and ownership
 
-An actor is `central`, or `<tier>/<name>`: `domain/<name>`, `task/<name>`, `user/<login>` (the person on the page), `kit/<part>` (the engine's own processes, e.g. `kit/page`). An engine takes it from `PODIO_ACTOR`, else `central`. Older stores hold other tiers in the log; they are history.
+An actor is `central`, or `<tier>/<name>`: `domain/<name>`, `task/<name>`, `user/<login>` (the person on the page), `kit/<part>` (the engine's own processes, e.g. `kit/page`). An engine takes it from `PODIO_ACTOR`, else `central`. No command runs as `kit/<part>`: podio refuses the name from `PODIO_ACTOR` and `--as`, and only its own code writes under it. Older stores hold other tiers in the log; they are history.
 
 - **Scope.** An actor acts in one scope, the store it opened (`PODIO_SCOPE`).
 - **Central** may change anything in the scope.

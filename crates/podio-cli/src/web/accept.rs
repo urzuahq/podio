@@ -12,7 +12,7 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 
 use crate::proof::{no_repo_code, tool_env};
-use crate::records::card::{accept_problem, commit_of, outside, staged_tree};
+use crate::records::card::{accept_problem, commit_of, lease, outside, staged_tree};
 use crate::records::common::py_str;
 use crate::records::github::{config_label, gh_read, repo_config_text, run_bounded};
 
@@ -655,7 +655,7 @@ pub(super) fn run(acc: &Value, head: &str, by: &By<'_>) -> Result<Done, String> 
         );
         return Err(behind.map_or(e.clone(), |b| format!("{e}\n{b}")));
     }
-    let done = accept_on(&p.repo, &base, acc, &p.setup, by).map_err(|e| match &behind {
+    let done = accept_on(&p.repo, &base, head, acc, &p.setup, by).map_err(|e| match &behind {
         Some(b) => format!("{e}\n{b}"),
         None => e,
     })?;
@@ -707,6 +707,7 @@ fn blobs_at(repo: &Path, sha: &str, named: &[String]) -> Result<Vec<String>, Str
 fn accept_on(
     repo: &Path,
     sha: &str,
+    head: &str,
     acc: &Value,
     setup: &Setup,
     by: &By<'_>,
@@ -813,7 +814,7 @@ fn accept_on(
     let mut add = vec!["add", "--"];
     add.extend(paths.iter().map(String::as_str));
     git(&wt.dir, &add, GIT_TIMEOUT).map_err(|e| format!("commit failed:\n{e}"))?;
-    let tree = staged_tree(&wt.dir, &named)?;
+    let tree = staged_tree(&wt.dir, sha, &named)?;
     if let Some(c) = &setup.check {
         if let Some(e) = shell_step(&wt.dir, c, &record) {
             return Err(e);
@@ -844,6 +845,7 @@ fn accept_on(
             "push",
             "--quiet",
             "--no-verify",
+            &lease(&branch, Some(head)),
             "origin",
             &format!("{commit}:refs/heads/{branch}"),
         ],

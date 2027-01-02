@@ -674,6 +674,8 @@ fn a_domain_cant_mark_its_card_as_acted_on() {
     }
 }
 
+const SERVE: [&str; 5] = ["serve", "--port", "0", "--origin", "https://page.test"];
+
 /// A page whose watch passes every second, stopped when dropped.
 struct Page(std::process::Child);
 
@@ -686,9 +688,15 @@ impl Drop for Page {
 
 impl Env {
     fn serve(&self) -> Page {
-        let args = ["serve", "--port", "0", "--origin", "https://page.test"];
-        let c = self
-            .command("central", &args)
+        Self::page(&mut self.command("central", &SERVE))
+    }
+
+    fn serve_with(&self, garita: &str) -> Page {
+        Self::page(self.command("central", &SERVE).env("PODIO_GARITA", garita))
+    }
+
+    fn page(c: &mut Command) -> Page {
+        let c = c
             .env("PODIO_MERGE_WATCH_EVERY", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -872,13 +880,59 @@ fn the_page_skips_no_gate_on_a_verdict_it_did_not_ask_for() {
     );
     let head = e.push("LICENSE", "main");
     e.faked("domain/api", &["pr", "add", PR]);
-    let state = |actor: &str| {
-        let o = e.run(actor, &["gate", "status", &format!("{PR}@{head}")]);
-        let v: Value = serde_json::from_slice(&o.stdout).unwrap();
-        v["gates"]["deep"]["state"].clone()
-    };
-    assert_eq!(state("domain/api"), "skipped");
-    assert_ne!(state("kit/page"), "skipped");
+    let at = format!("{PR}@{head}");
+    let o = e.run("domain/api", &["gate", "status", &at]);
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["gates"]["deep"]["state"], "skipped", "{v}");
+    e.faked("domain/api", &["ready", &at]);
+    let deep = |r: &Value| r["gates"]["deep"]["state"].clone();
+    assert_eq!(deep(&e.row()), "skipped", "{}", e.row());
+    let _page = e.serve_with("/nowhere/garita");
+    let row = e.until("the page reads the gate", |r| {
+        deep(r).is_string() && deep(r) != "skipped"
+    });
+    assert_eq!(row["garita"]["by"], "kit/garita", "{row}");
+}
+
+#[test]
+fn no_command_runs_as_one_of_podios_own_processes() {
+    let e = Env::new(true);
+    let head = e.push("LICENSE", "main");
+    e.faked("domain/api", &["pr", "add", PR]);
+    e.ok("domain/api", &["ready", &format!("{PR}@{head}")]);
+    let _page = e.serve();
+    let asked = e.until("the page asks", |r| r["garita"]["by"] == "kit/page");
+    let add = [
+        "pr",
+        "add",
+        PR,
+        "--domain",
+        "api",
+        "--class",
+        "docs",
+        "--no-person",
+    ];
+    for who in ["kit/page", "kit/github", "kit/garita", "kit/apply-judge"] {
+        let fake = e.dir.join("opt/fake");
+        let o = e
+            .command(who, &add)
+            .env("PODIO_GARITA", &fake)
+            .output()
+            .unwrap();
+        assert_eq!(o.status.code(), Some(2), "{who}: {}", stderr(&o));
+        assert!(stderr(&o).contains("no command runs as"), "{}", stderr(&o));
+        let o = e
+            .command("central", &[&["--as", who][..], &add].concat())
+            .output()
+            .unwrap();
+        assert_eq!(o.status.code(), Some(2), "--as {who}: {}", stderr(&o));
+    }
+    let row = e.row();
+    for k in ["class", "needs_person", "garita"] {
+        assert_eq!(row[k], asked[k], "{k}");
+    }
+    assert_eq!(e.card()["class"], "protected");
+    assert_eq!(e.card()["override_ok"], false);
 }
 
 #[test]
